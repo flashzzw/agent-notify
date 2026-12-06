@@ -48,8 +48,8 @@ func TestDispatcherSendAllDoesNotStopOnSingleChannelFailure(t *testing.T) {
 func TestDispatcherSendAllDedupeIsPerAgentEventSessionAndSender(t *testing.T) {
 	store := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
 	system := &fakeSender{name: "system"}
-	feishu := &fakeSender{name: "feishu"}
-	dispatcher := NewDispatcher(store, 60*time.Second, system, feishu)
+	wechatWork := &fakeSender{name: "wechat_work"}
+	dispatcher := NewDispatcher(store, 60*time.Second, system, wechatWork)
 
 	msg := Message{
 		Agent:     "codex",
@@ -66,8 +66,26 @@ func TestDispatcherSendAllDedupeIsPerAgentEventSessionAndSender(t *testing.T) {
 	if system.calls != 1 {
 		t.Fatalf("system calls = %d, want 1", system.calls)
 	}
-	if feishu.calls != 1 {
-		t.Fatalf("feishu calls = %d, want 1", feishu.calls)
+	if wechatWork.calls != 1 {
+		t.Fatalf("wechat_work calls = %d, want 1", wechatWork.calls)
+	}
+}
+
+func TestDispatcherSendAllNormalizesAgentAliasForDedupe(t *testing.T) {
+	store := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	sender := &fakeSender{name: "system"}
+	dispatcher := NewDispatcher(store, 60*time.Second, sender)
+
+	first := Message{Agent: "claude_code", Event: "run_completed", SessionID: "sess-alias", Title: "T", Body: "B"}
+	second := Message{Agent: "claude", Event: "run_completed", SessionID: "sess-alias", Title: "T", Body: "B"}
+	if err := dispatcher.SendAll(context.Background(), first); err != nil {
+		t.Fatalf("first SendAll() error = %v", err)
+	}
+	if err := dispatcher.SendAll(context.Background(), second); err != nil {
+		t.Fatalf("second SendAll() error = %v", err)
+	}
+	if sender.calls != 1 {
+		t.Fatalf("sender calls = %d, want 1 (claude_code and claude must share dedupe key)", sender.calls)
 	}
 }
 
@@ -201,5 +219,109 @@ func TestDedupeKeyEmptySessionFallsBackToPPID(t *testing.T) {
 	withSess.SessionID = "s1"
 	if dedupeKey(withSess, "system", 111) != dedupeKey(withSess, "system", 222) {
 		t.Fatal("non-empty session must ignore ppid")
+	}
+}
+
+type funcSender struct {
+	name string
+	fn   func(context.Context, Message) error
+}
+
+func (f *funcSender) Name() string                              { return f.name }
+func (f *funcSender) Send(ctx context.Context, m Message) error { return f.fn(ctx, m) }
+
+func TestDispatcherSendAllFansOutConcurrently(t *testing.T) {
+	store := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	// 两个 sender 互相等待对方进入 Send，只有并发扇出才能在超时前完成汇合。
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	bothEntered := make(chan struct{})
+	go func() {
+		arrived.Wait()
+		close(bothEntered)
+	}()
+
+	makeBarrierSender := func(name string) Sender {
+		return &funcSender{
+			name: name,
+			fn: func(ctx context.Context, _ Message) error {
+				arrived.Done()
+				select {
+				case <-bothEntered:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+	}
+
+	dispatcher := NewDispatcherWithTimeout(store, 60*time.Second, 2*time.Second, makeBarrierSender("ch1"), makeBarrierSender("ch2"))
+	if err := dispatcher.SendAll(context.Background(), Message{Agent: "claude", Event: "run_completed", SessionID: "s-conc"}); err != nil {
+		t.Fatalf("SendAll() failed to fan out concurrently: %v", err)
+	}
+}
+
+func TestDispatcherSendAllIsolatesPerChannelTimeoutAndOrdersErrors(t *testing.T) {
+	store := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	var slowCalls, fastCalls int
+	var mu sync.Mutex
+
+	slow := &funcSender{
+		name: "slow",
+		fn: func(ctx context.Context, _ Message) error {
+			mu.Lock()
+			slowCalls++
+			callNum := slowCalls
+			mu.Unlock()
+			if callNum == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	fast := &funcSender{
+		name: "fast",
+		fn: func(_ context.Context, _ Message) error {
+			mu.Lock()
+			fastCalls++
+			mu.Unlock()
+			return nil
+		},
+	}
+	fail := &funcSender{
+		name: "fail",
+		fn: func(_ context.Context, _ Message) error {
+			return errors.New("remote boom")
+		},
+	}
+
+	msg := Message{Agent: "claude", Event: "permission_required", SessionID: "s-iso"}
+	dispatcher := NewDispatcherWithTimeout(store, 60*time.Second, 50*time.Millisecond, slow, fast, fail)
+	err := dispatcher.SendAll(context.Background(), msg)
+	if err == nil {
+		t.Fatal("SendAll() error = nil, want aggregated timeout + failure errors")
+	}
+	errText := err.Error()
+	idxSlow := strings.Index(errText, "slow:")
+	idxFail := strings.Index(errText, "fail:")
+	if idxSlow < 0 || idxFail < 0 || idxSlow > idxFail {
+		t.Fatalf("errors should preserve sender registration order (slow before fail), got: %q", errText)
+	}
+	if !strings.Contains(errText, context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected slow sender deadline exceeded in %q", errText)
+	}
+	if fastCalls != 1 {
+		t.Fatalf("fast sender calls = %d, want 1 (must not be starved by slow sender)", fastCalls)
+	}
+
+	// 超时失败的 slow 应清除去重预留以便重试，已成功的 fast 保持去重。
+	retryDispatcher := NewDispatcherWithTimeout(store, 60*time.Second, 50*time.Millisecond, slow, fast)
+	if err := retryDispatcher.SendAll(context.Background(), msg); err != nil {
+		t.Fatalf("retry SendAll() error = %v, want nil", err)
+	}
+	if slowCalls != 2 || fastCalls != 1 {
+		t.Fatalf("after retry calls = slow:%d fast:%d, want 2/1", slowCalls, fastCalls)
 	}
 }

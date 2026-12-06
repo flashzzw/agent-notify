@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestStoreShouldSendBlocksRecentlyMarkedKeys(t *testing.T) {
+func TestStoreReserveSendBlocksWithinWindowAndAllowsAfterExpiry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	store := NewStore(path)
 	now := time.Date(2026, 4, 5, 12, 0, 0, 0, time.UTC)
@@ -17,31 +17,32 @@ func TestStoreShouldSendBlocksRecentlyMarkedKeys(t *testing.T) {
 	if err := store.MarkSent(key, 60*time.Second, now); err != nil {
 		t.Fatalf("MarkSent() error = %v, want nil", err)
 	}
-	if allow, err := store.ShouldSend(key, 60*time.Second, now.Add(30*time.Second)); err != nil || allow {
-		t.Fatalf("ShouldSend() within window = (%v, %v), want (false, nil)", allow, err)
+	if allow, err := store.ReserveSend(key, 60*time.Second, now.Add(30*time.Second)); err != nil || allow {
+		t.Fatalf("ReserveSend() within window = (%v, %v), want (false, nil)", allow, err)
 	}
-	if allow, err := store.ShouldSend(key, 60*time.Second, now.Add(61*time.Second)); err != nil || !allow {
-		t.Fatalf("ShouldSend() after window = (%v, %v), want (true, nil)", allow, err)
+	if allow, err := store.ReserveSend(key, 60*time.Second, now.Add(61*time.Second)); err != nil || !allow {
+		t.Fatalf("ReserveSend() after window = (%v, %v), want (true, nil)", allow, err)
 	}
 }
 
-func TestStoreShouldSendDoesNotDedupeUntilMarkedSent(t *testing.T) {
+func TestStoreReserveSendRefreshesWindowOnMarkSent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	store := NewStore(path)
 	now := time.Date(2026, 4, 5, 12, 0, 0, 0, time.UTC)
 	key := "claude:permission_required:sess-1:system"
 
-	if allow, err := store.ShouldSend(key, 60*time.Second, now); err != nil || !allow {
-		t.Fatalf("first ShouldSend() = (%v, %v), want (true, nil)", allow, err)
+	if allow, err := store.ReserveSend(key, 60*time.Second, now); err != nil || !allow {
+		t.Fatalf("first ReserveSend() = (%v, %v), want (true, nil)", allow, err)
 	}
-	if allow, err := store.ShouldSend(key, 60*time.Second, now.Add(30*time.Second)); err != nil || !allow {
-		t.Fatalf("second ShouldSend() before mark = (%v, %v), want (true, nil)", allow, err)
-	}
+	// 发送完成时间晚于预留时间，MarkSent 刷新窗口起点。
 	if err := store.MarkSent(key, 60*time.Second, now.Add(30*time.Second)); err != nil {
 		t.Fatalf("MarkSent() error = %v, want nil", err)
 	}
-	if allow, err := store.ShouldSend(key, 60*time.Second, now.Add(45*time.Second)); err != nil || allow {
-		t.Fatalf("third ShouldSend() after mark = (%v, %v), want (false, nil)", allow, err)
+	if allow, err := store.ReserveSend(key, 60*time.Second, now.Add(75*time.Second)); err != nil || allow {
+		t.Fatalf("ReserveSend() within refreshed window = (%v, %v), want (false, nil)", allow, err)
+	}
+	if allow, err := store.ReserveSend(key, 60*time.Second, now.Add(91*time.Second)); err != nil || !allow {
+		t.Fatalf("ReserveSend() after refreshed window = (%v, %v), want (true, nil)", allow, err)
 	}
 }
 

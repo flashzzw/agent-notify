@@ -3,6 +3,7 @@ package agenthooks
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"time"
 
@@ -12,16 +13,28 @@ import (
 	"github.com/flashzzw/agent-notify/internal/state"
 )
 
+// Handle 统一执行「从 stdin 解析 Agent hook 事件 → 解析失败记日志跳过 → 分发通知」，
+// 取代各 *hooks 包中逐行重复的 handler 包装。
+func Handle(ctx context.Context, cfg config.Config, statePath, logPath string, stdin io.Reader, parse func(io.Reader) (notify.Message, error)) error {
+	msg, err := parse(stdin)
+	if err != nil {
+		return state.AppendLog(logPath, fmt.Sprintf("skip event: %v", err))
+	}
+	return Dispatch(ctx, cfg, statePath, logPath, msg)
+}
+
 // turnStarted 只用来让 magpie 插件计算回合用时，本身永远不是一条通知。
 const turnStarted = "turn_started"
 
-// newSystemSender 返回本机 Windows Toast 发送器；系统通知不可用时返回错误。
-// 做成包级变量是为了让测试替换掉真实的 PowerShell 调用。
-var newSystemSender = func() (notify.Sender, error) {
-	if err := notify.SystemStatus(); err != nil {
-		return nil, err
+// newSystemSender 仅作测试接缝：非 nil 时通过 notify.WithSystemSender 替换
+// 本机 Windows Toast 构造，隔离 PowerShell 调用；生产路径为 nil，直接走 notify 唯一注册表。
+var newSystemSender func() (notify.Sender, error)
+
+func channelBuildOpts() []notify.BuildOption {
+	if newSystemSender == nil {
+		return nil
 	}
-	return notify.NewSystemSender(notify.DefaultRunner), nil
+	return []notify.BuildOption{notify.WithSystemSender(newSystemSender)}
 }
 
 func Dispatch(ctx context.Context, cfg config.Config, statePath, logPath string, msg notify.Message) error {
@@ -37,7 +50,7 @@ func Dispatch(ctx context.Context, cfg config.Config, statePath, logPath string,
 	subscribed := slices.Contains(n.Events, msg.Event)
 	if cfg.Magpie.Enabled {
 		// 转发模式：事件过滤、文案、去重都由插件决定，这里不看本机的 events。
-		forwardErr := magpieforward.Send(ctx, cfg.Magpie, magpieforward.EventFromMessage(msg))
+		forwardErr := magpieforward.Send(ctx, cfg.Magpie, magpieforward.EventFromDomain(msg.DomainEvent()))
 		if forwardErr == nil {
 			return nil
 		}
@@ -52,7 +65,7 @@ func Dispatch(ctx context.Context, cfg config.Config, statePath, logPath string,
 		if !subscribed {
 			return logErr
 		}
-		sender, err := newSystemSender()
+		sender, err := notify.BuildSender(n.Channels, "system", channelBuildOpts()...)
 		if err != nil {
 			return state.AppendLog(logPath, fmt.Sprintf("magpie fallback unavailable agent=%s event=%s: %v", msg.Agent, msg.Event, err))
 		}
@@ -61,19 +74,20 @@ func Dispatch(ctx context.Context, cfg config.Config, statePath, logPath string,
 	if msg.Event == turnStarted || !subscribed {
 		return nil
 	}
-	var senders []notify.Sender
-	if n.Channels.System.Enabled {
-		senders = append(senders, notify.NewSystemSender(notify.DefaultRunner))
+	senders, buildErrs := notify.BuildEnabledSenders(n.Channels, channelBuildOpts()...)
+	var logErr error
+	for _, err := range buildErrs {
+		logErr = state.AppendLog(logPath, fmt.Sprintf("channel unavailable agent=%s event=%s: %v", msg.Agent, msg.Event, err))
 	}
-	if n.Channels.WechatWork.Enabled {
-		senders = append(senders, notify.NewWechatWorkSender(n.Channels.WechatWork.WebhookURL))
+	if len(senders) == 0 {
+		return logErr
 	}
 	return send(ctx, cfg, statePath, logPath, msg, senders)
 }
 
-// send 是本机发送路径：渲染模板、应用冻结、去重并发送。
+// send 是本机发送路径：渲染模板、应用冻结、并发扇出并按单渠道隔离超时。
 func send(ctx context.Context, cfg config.Config, statePath, logPath string, msg notify.Message, senders []notify.Sender) error {
-	// 模板在 Dispatch 层渲染：三个 hooks 解析器只产默认文案，两个渠道共享
+	// 模板在 Dispatch 层渲染：各 hooks 解析器只产默认文案，全部渠道共享
 	// 模板后的 Title/Body（企微排版逻辑不变，自然生效）。
 	msg = notify.ApplyTemplates(msg, cfg.Behavior.TitleTemplate, cfg.Behavior.BodyTemplate)
 	freeze := state.NewFreezeStore(state.FreezePath(statePath)).Load()
@@ -83,9 +97,12 @@ func send(ctx context.Context, cfg config.Config, statePath, logPath string, msg
 			active = append(active, s)
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Behavior.SendTimeoutSeconds)*time.Second)
-	defer cancel()
-	dispatcher := notify.NewDispatcher(state.NewStore(statePath), time.Duration(cfg.Behavior.DedupeSeconds)*time.Second, active...)
+	dispatcher := notify.NewDispatcherWithTimeout(
+		state.NewStore(statePath),
+		time.Duration(cfg.Behavior.DedupeSeconds)*time.Second,
+		time.Duration(cfg.Behavior.SendTimeoutSeconds)*time.Second,
+		active...,
+	)
 	if err := dispatcher.SendAll(ctx, msg); err != nil {
 		return state.AppendLog(logPath, fmt.Sprintf("dispatch error agent=%s event=%s: %v", msg.Agent, msg.Event, err))
 	}

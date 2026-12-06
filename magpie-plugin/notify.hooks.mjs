@@ -14,7 +14,7 @@ import { now, later, cancel, setClock } from "./clock.mjs"
 import { options, activeChannels } from "./options.mjs"
 import { agentId } from "./message.mjs"
 import { emit, emitSignIn, moveCooldown, noteIgnored, noteModel, settled, reset as resetHub } from "./hub.mjs"
-import { ensureService } from "./service.mjs"
+import { ensureService } from "./lifecycle.mjs"
 
 // 进行中的会话：key -> { key, base, start, seen, agent, model, cwd, session, busy, waiting, nested, failed, background, compactedAt }
 //   base     会话所在的 session（没有就用 agent 加目录）

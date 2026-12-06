@@ -9,11 +9,12 @@ func TestFormatTitle(t *testing.T) {
 		event string
 		want  string
 	}{
+		{name: "claude canonical id", agent: "claude", event: "run_completed", want: "Claude Code 运行完成"},
 		{name: "claude permission", agent: "claude_code", event: "permission_required", want: "Claude Code 等待授权"},
 		{name: "claude failed", agent: "claude_code", event: "run_failed", want: "Claude Code 运行失败"},
 		{name: "codex completed", agent: "codex", event: "run_completed", want: "Codex 运行完成"},
-		{name: "grok completed", agent: "grok", event: "run_completed", want: "Grok 运行完成"},
-		{name: "grok session", agent: "grok", event: "session_start", want: "Grok 会话开始"},
+		{name: "omo alias", agent: "opencode", event: "input_required", want: "Oh My OpenCode 等待输入"},
+		{name: "unknown passthrough", agent: "custom", event: "run_completed", want: "custom 运行完成"},
 	}
 
 	for _, tt := range tests {

@@ -27,23 +27,3 @@ func TestLenientObject(t *testing.T) {
 		})
 	}
 }
-
-func TestLenientBool(t *testing.T) {
-	cases := []struct {
-		raw  string
-		want bool
-	}{
-		{`true`, true},
-		{`false`, false},
-		{`"true"`, true},
-		{`"false"`, false},
-		{``, false},
-		{`1`, false},
-		{`{bad`, false},
-	}
-	for _, tc := range cases {
-		if got := LenientBool(json.RawMessage(tc.raw)); got != tc.want {
-			t.Fatalf("LenientBool(%s) = %v, want %v", tc.raw, got, tc.want)
-		}
-	}
-}

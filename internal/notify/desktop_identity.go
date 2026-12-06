@@ -4,7 +4,8 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"fmt"
-	"strings"
+
+	"github.com/flashzzw/agent-notify/internal/config"
 )
 
 // Embed the existing notification artwork so standalone binaries work offline.
@@ -18,6 +19,12 @@ var claudeIcon []byte
 //go:embed icons/omo.png
 var omoIcon []byte
 
+var embeddedAgentIcons = map[string][]byte{
+	"claude": claudeIcon,
+	"codex":  codexIcon,
+	"omo":    omoIcon,
+}
+
 type desktopIdentity struct {
 	AppID       string
 	DisplayName string
@@ -27,16 +34,14 @@ type desktopIdentity struct {
 
 func identityForAgent(agent string) desktopIdentity {
 	identity := desktopIdentity{AppID: "AgentNotify.Desktop", DisplayName: "Agent Notify"}
-	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "codex":
-		identity.AppID += ".Codex"
-		identity.DisplayName, identity.Icon = "Codex Notify", codexIcon
-	case "claude", "claude_code":
-		identity.AppID += ".Claude"
-		identity.DisplayName, identity.Icon = "Claude Notify", claudeIcon
-	case "omo", "opencode":
-		identity.AppID += ".OMO"
-		identity.DisplayName, identity.Icon = "OMO Notify", omoIcon
+	if spec, ok := config.LookupAgent(agent); ok {
+		if spec.DesktopAppSuffix != "" {
+			identity.AppID += "." + spec.DesktopAppSuffix
+		}
+		if spec.DesktopName != "" {
+			identity.DisplayName = spec.DesktopName
+		}
+		identity.Icon = embeddedAgentIcons[spec.ID]
 	}
 	if len(identity.Icon) > 0 {
 		// A content-based name lets existing notifications keep their old icon

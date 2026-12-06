@@ -1,7 +1,7 @@
 // Windows Toast：通过 Windows PowerShell 调 WinRT 弹出。magpie 跑在 Windows 上时
 // 直接调 powershell.exe；跑在 WSL 里时走互操作。请求整体以 Base64 经 stdin 传入，
-// 脚本本身是固定常量，用户文本只会进 XML 文本节点，不会变成可执行代码。
-// 脚本与 Go 端 internal/notify/windows.go 保持一致，两边共用同一组通知身份和图标缓存。
+// 固定脚本存于同目录 toast.ps1（与 Go 端 internal/notify/toast.ps1 共享契约），
+// 用户文本只会进 XML 文本节点，不会变成可执行代码。
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
@@ -9,51 +9,14 @@ import { cut, originLabel } from "./message.mjs"
 
 const WSL_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 const TIMEOUT = 10_000
+const DEFAULT_DURATION = "long"
+const DEFAULT_EXPIRATION_SECONDS = 300
+const DEFAULT_AUDIO_SRC = "ms-winsoundevent:Notification.Default"
 
-const SCRIPT = `$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
-$appID = $request.AppID
-$iconPath = $null
-if ($request.Icon) {
-    $iconDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AgentNotify\\icons'
-    [IO.Directory]::CreateDirectory($iconDir) | Out-Null
-    $iconPath = Join-Path $iconDir $request.IconFile
-    if (-not [IO.File]::Exists($iconPath)) {
-        $temporaryIcon = $iconPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
-        try {
-            [IO.File]::WriteAllBytes($temporaryIcon, [Convert]::FromBase64String($request.Icon))
-            try { [IO.File]::Move($temporaryIcon, $iconPath) } catch {
-                if (-not [IO.File]::Exists($iconPath)) { throw }
-            }
-        } finally {
-            if ([IO.File]::Exists($temporaryIcon)) { [IO.File]::Delete($temporaryIcon) }
-        }
-    }
-}
-$key = 'HKCU:\\Software\\Classes\\AppUserModelId\\' + $appID
-if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
-New-ItemProperty -Path $key -Name 'DisplayName' -Value $request.DisplayName -PropertyType String -Force | Out-Null
-if ($iconPath) {
-    New-ItemProperty -Path $key -Name 'IconUri' -Value $iconPath -PropertyType String -Force | Out-Null
-}
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml($request.XML)
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-$toast.ExpirationTime = [DateTimeOffset]::Now.AddMinutes(5)
-$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appID)
-$setting = $null
-try { $setting = $notifier.get_Setting() } catch {
-    if ($_.Exception.InnerException.HResult -ne -2147023728) { throw }
-}
-if ($null -ne $setting -and $setting -ne [Windows.UI.Notifications.NotificationSetting]::Enabled) { throw 'Windows notifications are disabled for Agent Notify or by policy' }
-$notifier.Show($toast)
-`
+const SCRIPT = readFileSync(new URL("./toast.ps1", import.meta.url), "utf8")
 
 const esc = (s) => String(s).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c])
-// XML 1.0 不允许的控制字符会让整条通知 LoadXml 失败
+// XML 1.0 不允许的控制字符与非字符会让整条通知 LoadXml 失败
 const clean = (s) => String(s ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
 
 const identities = {
@@ -76,17 +39,54 @@ function identity(agent) {
   return icon ? { ...out, IconFile: icon.file, Icon: icon.data } : out
 }
 
-// m: build() 的结果。Toast 自带时间，底部一行放项目和来源。正文只有文字：
-// Agent 的图标只作为通知身份的小图标显示在顶部来源名旁，不在正文前再放一张大图。
+// 当前所有事件保持等价默认值（长驻、5 分钟过期、系统默认音）；
+// 0.2.x 可直接在此按事件细化过期时长或 Win11 urgent scenario，无需修改 toast.ps1。
+export function policyForEvent(_kind) {
+  return {
+    duration: DEFAULT_DURATION,
+    scenario: "",
+    expirationSeconds: DEFAULT_EXPIRATION_SECONDS,
+    audioSrc: DEFAULT_AUDIO_SRC,
+  }
+}
+
+function normalizePolicy(kind, override) {
+  const base = policyForEvent(kind)
+  if (!override || typeof override !== "object") return base
+  const duration = typeof override.duration === "string" && override.duration.trim() ? override.duration.trim() : base.duration
+  const scenario = typeof override.scenario === "string" && override.scenario.trim() ? override.scenario.trim() : base.scenario
+  const expirationSeconds = Number.isInteger(override.expirationSeconds) && override.expirationSeconds > 0
+    ? override.expirationSeconds
+    : base.expirationSeconds
+  const audioSrc = typeof override.audioSrc === "string" && override.audioSrc.trim() ? override.audioSrc.trim() : base.audioSrc
+  return { duration, scenario, expirationSeconds, audioSrc }
+}
+
+// buildRequest 依据 Agent 身份、事件策略与归一化文本构造发往 toast.ps1 的结构化请求。
+// 正文只有文字：Agent 图标只作为通知身份小图标显示在顶部来源名旁，不在正文前再放一张大图。
+export function buildRequest({ agent, kind, title, body, attribution, policy } = {}) {
+  const id = identity(agent)
+  const p = normalizePolicy(kind, policy)
+  const attr = cut(clean(attribution).trim(), 60)
+  const scenarioAttr = p.scenario ? ` scenario="${esc(clean(p.scenario))}"` : ""
+  let xml = `<toast duration="${esc(clean(p.duration))}"${scenarioAttr}><visual><binding template="ToastGeneric">`
+  xml += `<text>${esc(cut(clean(title), 120))}</text><text>${esc(cut(clean(body), 1200))}</text>`
+  if (attr) xml += `<text placement="attribution">${esc(attr)}</text>`
+  xml += `</binding></visual><audio src="${esc(clean(p.audioSrc))}"/></toast>`
+  return { ...id, XML: xml, ExpirationSeconds: p.expirationSeconds }
+}
+
+// m: build() 的结果。Toast 自带时间，插件端底部一行放项目和来源。
 export function request(m) {
-  const id = identity(m.agent)
   const origin = originLabel(m.origin)
-  const attribution = cut([m.project, origin].filter(Boolean).join(" · "), 60)
-  let xml = `<toast duration="long"><visual><binding template="ToastGeneric">`
-  xml += `<text>${esc(cut(clean(m.title), 120))}</text><text>${esc(cut(clean(m.body), 1200))}</text>`
-  if (attribution) xml += `<text placement="attribution">${esc(clean(attribution))}</text>`
-  xml += `</binding></visual><audio src="ms-winsoundevent:Notification.Default"/></toast>`
-  return { ...id, XML: xml }
+  const attribution = [m.project, origin].filter(Boolean).join(" · ")
+  return buildRequest({
+    agent: m.agent,
+    kind: m.kind,
+    title: m.title,
+    body: m.body,
+    attribution,
+  })
 }
 
 export function powershell(platform = process.platform) {

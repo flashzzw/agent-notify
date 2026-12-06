@@ -14,8 +14,6 @@ import (
 
 const currentConfigVersion = 3
 
-var Agents = []string{"claude", "codex", "omo"}
-
 type Config struct {
 	Version  int            `yaml:"version"`
 	Agent    AgentConfig    `yaml:"agent"`
@@ -25,44 +23,50 @@ type Config struct {
 	// Legacy fields round-trip without being executable in the first-release runtime.
 	Extra map[string]any `yaml:",inline"`
 }
+
+// AgentConfig 按静态 Agent 目录动态保存每个 Agent 的接入状态，同时保留未知配置键往返。
+// YAML 序列化严格按目录顺序和 ConfigKey（claude_code / codex / omo）输出，线格式完全兼容。
 type AgentConfig struct {
-	ClaudeCode AgentTargetConfig `yaml:"claude_code"`
-	Codex      AgentTargetConfig `yaml:"codex"`
-	OMO        AgentTargetConfig `yaml:"omo"`
-	Extra      map[string]any    `yaml:",inline"`
+	items map[string]*AgentTargetConfig
+	Extra map[string]any
 }
+
 type AgentTargetConfig struct {
 	Enabled        bool     `yaml:"enabled"`
 	InstallScope   string   `yaml:"install_scope"`
 	InstalledPaths []string `yaml:"installed_paths,omitempty"`
 	BinaryPath     string   `yaml:"binary_path,omitempty"`
 }
+
+// NotifyConfig 按静态 Agent 目录动态保存每个 Agent 的事件与渠道配置，同时保留未知配置键往返。
 type NotifyConfig struct {
-	ClaudeCode AgentNotifyConfig `yaml:"claude_code"`
-	Codex      AgentNotifyConfig `yaml:"codex"`
-	OMO        AgentNotifyConfig `yaml:"omo"`
-	Extra      map[string]any    `yaml:",inline"`
+	items map[string]*AgentNotifyConfig
+	Extra map[string]any
 }
+
 type AgentNotifyConfig struct {
 	Events   []string       `yaml:"events"`
 	Channels ChannelsConfig `yaml:"channels"`
 }
+
 type ChannelsConfig struct {
 	System     SystemChannelConfig     `yaml:"system"`
 	WechatWork WechatWorkChannelConfig `yaml:"wechat_work"`
 	Extra      map[string]any          `yaml:",inline"`
 }
+
 type SystemChannelConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
+
 type WechatWorkChannelConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	WebhookURL string `yaml:"webhook_url,omitempty"`
 }
+
 type BehaviorConfig struct {
-	DedupeSeconds      int    `yaml:"dedupe_seconds"`
-	SendTimeoutSeconds int    `yaml:"send_timeout_seconds"`
-	Locale             string `yaml:"locale"`
+	DedupeSeconds      int `yaml:"dedupe_seconds"`
+	SendTimeoutSeconds int `yaml:"send_timeout_seconds"`
 	// TitleTemplate / BodyTemplate 渲染通知标题与正文；空值保持各解析器的默认文案。
 	TitleTemplate string `yaml:"title_template,omitempty"`
 	BodyTemplate  string `yaml:"body_template,omitempty"`
@@ -82,73 +86,143 @@ type MagpieConfig struct {
 // DefaultMagpiePort 与插件 package.json 里的默认端口一致。
 const DefaultMagpiePort = 3497
 
-func AgentName(agent string) string {
-	switch agent {
-	case "claude", "claude_code":
-		return "Claude Code"
-	case "codex":
-		return "Codex"
-	case "omo", "opencode":
-		return "Oh My OpenCode"
-	default:
-		return agent
+func (a *AgentConfig) ensure(id string) *AgentTargetConfig {
+	if a.items == nil {
+		a.items = make(map[string]*AgentTargetConfig, len(agentCatalog))
 	}
+	if a.items[id] == nil {
+		a.items[id] = &AgentTargetConfig{}
+	}
+	return a.items[id]
 }
-func NormalizeAgent(agent string) string {
-	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "claude", "claude_code":
-		return "claude"
-	case "codex":
-		return "codex"
-	case "omo", "opencode":
-		return "omo"
-	default:
-		return ""
+
+func (n *NotifyConfig) ensure(id string) *AgentNotifyConfig {
+	if n.items == nil {
+		n.items = make(map[string]*AgentNotifyConfig, len(agentCatalog))
 	}
+	if n.items[id] == nil {
+		n.items[id] = &AgentNotifyConfig{}
+	}
+	return n.items[id]
+}
+
+func (a *AgentConfig) UnmarshalYAML(value *yaml.Node) error {
+	return unmarshalAgentMap(value, func(id string) any { return a.ensure(id) }, &a.Extra)
+}
+
+func (a AgentConfig) MarshalYAML() (any, error) {
+	return marshalAgentMap(func(id string) any {
+		if a.items != nil && a.items[id] != nil {
+			return a.items[id]
+		}
+		return AgentTargetConfig{}
+	}, a.Extra)
+}
+
+func (n *NotifyConfig) UnmarshalYAML(value *yaml.Node) error {
+	return unmarshalAgentMap(value, func(id string) any { return n.ensure(id) }, &n.Extra)
+}
+
+func (n NotifyConfig) MarshalYAML() (any, error) {
+	return marshalAgentMap(func(id string) any {
+		if n.items != nil && n.items[id] != nil {
+			return n.items[id]
+		}
+		return AgentNotifyConfig{}
+	}, n.Extra)
+}
+
+func unmarshalAgentMap(value *yaml.Node, targetFor func(id string) any, extra *map[string]any) error {
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("agent 配置节必须为 YAML 映射")
+	}
+	seen := make(map[string]bool, len(agentCatalog))
+	legacy := make(map[string]*yaml.Node)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		if spec, ok := lookupAgentByConfigKey(key); ok {
+			if err := val.Decode(targetFor(spec.ID)); err != nil {
+				return err
+			}
+			seen[spec.ID] = true
+			continue
+		}
+		if spec, ok := lookupAgentByLegacyKey(key); ok {
+			// 旧键仅在目标规范键未显式出现时迁入，绝不写入 Extra。
+			legacy[spec.ID] = val
+			continue
+		}
+		var raw any
+		if err := val.Decode(&raw); err != nil {
+			return err
+		}
+		if *extra == nil {
+			*extra = map[string]any{}
+		}
+		(*extra)[key] = raw
+	}
+	for id, node := range legacy {
+		if seen[id] {
+			continue
+		}
+		if err := node.Decode(targetFor(id)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func marshalAgentMap(valueFor func(id string) any, extra map[string]any) (*yaml.Node, error) {
+	out := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for _, spec := range agentCatalog {
+		var vn yaml.Node
+		if err := vn.Encode(valueFor(spec.ID)); err != nil {
+			return nil, err
+		}
+		out.Content = append(out.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: spec.ConfigKey},
+			&vn,
+		)
+	}
+	if len(extra) > 0 {
+		keys := make([]string, 0, len(extra))
+		for k := range extra {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			var vn yaml.Node
+			if err := vn.Encode(extra[k]); err != nil {
+				return nil, err
+			}
+			out.Content = append(out.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+				&vn,
+			)
+		}
+	}
+	return out, nil
 }
 
 // Target centralizes aliases and prevents an unknown agent falling back to Claude.
 func (c *Config) Target(agent string) (*AgentTargetConfig, *AgentNotifyConfig, error) {
-	switch NormalizeAgent(agent) {
-	case "claude":
-		return &c.Agent.ClaudeCode, &c.Notify.ClaudeCode, nil
-	case "codex":
-		return &c.Agent.Codex, &c.Notify.Codex, nil
-	case "omo":
-		return &c.Agent.OMO, &c.Notify.OMO, nil
-	default:
-		return nil, nil, fmt.Errorf("unsupported agent %q (claude, codex, omo)", agent)
+	id := NormalizeAgent(agent)
+	if id == "" {
+		return nil, nil, fmt.Errorf("unsupported agent %q (%s)", agent, AgentListText(", "))
 	}
+	return c.Agent.ensure(id), c.Notify.ensure(id), nil
 }
 
-// Events 返回某 Agent 的可订阅事件白名单（校验与向导选项来源）。
-// 与 defaultEvents 分离：白名单随版本扩展，默认选择集保持首期集合，
-// 升级用户与新装用户都不会意外收到更多通知。
-func Events(agent string) []string {
-	switch NormalizeAgent(agent) {
-	case "codex":
-		return []string{"permission_required", "run_completed", "run_interrupted", "subagent_completed"}
-	case "claude":
-		// Claude Code 无 Interrupt 类 hook 事件，故不提供 run_interrupted。
-		// tool_failed（PostToolUseFailure）每次工具失败都会触发，默认不订阅；
-		// run_failed 只对应 StopFailure（回合因 API 错误终止）。
-		return []string{"permission_required", "input_required", "run_completed", "run_failed", "subagent_completed", "tool_failed"}
-	default:
-		return []string{"permission_required", "input_required", "run_completed", "run_failed", "run_interrupted", "subagent_completed"}
-	}
-}
-
-// defaultEvents 是新装与缺省配置的默认选择集（首期集合，不含新增事件）。
-func defaultEvents(agent string) []string {
-	switch NormalizeAgent(agent) {
-	case "codex":
-		return []string{"permission_required", "run_completed"}
-	default:
-		return []string{"permission_required", "input_required", "run_completed", "run_failed"}
-	}
-}
 func Default() Config {
-	c := Config{Version: currentConfigVersion, Behavior: BehaviorConfig{DedupeSeconds: 10, SendTimeoutSeconds: 10, Locale: "zh-CN"}, Magpie: MagpieConfig{Port: DefaultMagpiePort}}
+	c := Config{
+		Version:  currentConfigVersion,
+		Behavior: BehaviorConfig{DedupeSeconds: 10, SendTimeoutSeconds: 10},
+		Magpie:   MagpieConfig{Port: DefaultMagpiePort},
+	}
 	for _, id := range Agents {
 		a, n, _ := c.Target(id)
 		a.InstallScope = "user"
@@ -156,6 +230,7 @@ func Default() Config {
 	}
 	return c
 }
+
 func RecordInstalledPath(paths []string, path string) []string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -166,6 +241,7 @@ func RecordInstalledPath(paths []string, path string) []string {
 	}
 	return paths
 }
+
 func dataPath(name string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -173,6 +249,7 @@ func dataPath(name string) (string, error) {
 	}
 	return filepath.Join(home, ".agent-notify", name), nil
 }
+
 func DefaultPath() (string, error) { return dataPath("config.yaml") }
 
 // MagpieEndpointPath 是插件与本程序同在一个系统时端点文件的默认位置。
@@ -195,36 +272,13 @@ func Load(path string) (Config, error) {
 	if c.Version > currentConfigVersion {
 		return Config{}, fmt.Errorf("配置版本 %d 高于当前支持版本 %d", c.Version, currentConfigVersion)
 	}
-	// Existing OpenCode installations become OMO; explicit new fields win.
-	var raw struct {
-		Agent  map[string]yaml.Node
-		Notify map[string]yaml.Node
-	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return Config{}, err
-	}
-	if _, ok := raw.Agent["omo"]; !ok {
-		if old, ok := raw.Agent["opencode"]; ok {
-			if err := old.Decode(&c.Agent.OMO); err != nil {
-				return Config{}, err
-			}
-		}
-	}
-	if _, ok := raw.Notify["omo"]; !ok {
-		if old, ok := raw.Notify["opencode"]; ok {
-			if err := old.Decode(&c.Notify.OMO); err != nil {
-				return Config{}, err
-			}
-		}
-	}
-	delete(c.Agent.Extra, "opencode")
-	delete(c.Notify.Extra, "opencode")
 	c.Version = currentConfigVersion
 	if err := c.Validate(); err != nil {
 		return Config{}, err
 	}
 	return c, nil
 }
+
 func (c Config) Validate() error {
 	if c.Version != currentConfigVersion {
 		return fmt.Errorf("不支持的配置版本 %d", c.Version)
@@ -254,10 +308,8 @@ func (c Config) Validate() error {
 				return fmt.Errorf("%s 不支持事件 %q", id, event)
 			}
 		}
-		if n.Channels.WechatWork.Enabled {
-			if err := ValidateWebhook(n.Channels.WechatWork.WebhookURL); err != nil {
-				return fmt.Errorf("%s: %w", id, err)
-			}
+		if err := ValidateChannels(n.Channels); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
 		}
 	}
 	return nil
@@ -293,6 +345,7 @@ func ValidateWebhook(value string) error {
 	}
 	return fmt.Errorf("请填写企业微信群机器人 HTTPS Webhook（qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…）")
 }
+
 func Save(path string, c Config) error {
 	if err := c.Validate(); err != nil {
 		return err

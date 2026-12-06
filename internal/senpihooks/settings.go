@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/hookinstall"
 )
 
 const marker = "agent-notify senpi extension"
@@ -67,7 +68,7 @@ export default function (pi) {
 }
 `
 
-func render(binary string, opts common.InstallOptions) []byte {
+func render(binary string, opts hookinstall.Options) []byte {
 	b, _ := json.Marshal(binary)
 	c, _ := json.Marshal(opts.ConfigPath)
 	t, _ := json.Marshal(opts.TurnEvents)
@@ -77,13 +78,8 @@ func render(binary string, opts common.InstallOptions) []byte {
 	return []byte(strings.ReplaceAll(s, "__CONFIG__", string(c)))
 }
 
-// Install 写入不上报回合开始的扩展；需要时用 InstallWithOptions。
-func Install(path, binary, config string) error {
-	return InstallWithOptions(path, binary, common.InstallOptions{ConfigPath: config})
-}
-
-// InstallWithOptions 整体重渲染扩展文件；opts.TurnEvents 决定是否上报回合开始。
-func InstallWithOptions(path, binary string, opts common.InstallOptions) error {
+// Install 整体重渲染扩展文件；opts.TurnEvents 决定是否上报回合开始。
+func Install(path, binary string, opts hookinstall.Options) error {
 	if data, err := os.ReadFile(path); err == nil && !strings.HasPrefix(string(data), "// "+marker+"\n") {
 		return fmt.Errorf("拒绝覆盖非 Agent Notify 扩展: %s", path)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {

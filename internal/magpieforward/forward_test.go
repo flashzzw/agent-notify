@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -96,8 +97,8 @@ func TestSendPostsEventToEndpointFromConfiguredFile(t *testing.T) {
 			t.Fatalf("%s = %v, want %v (event %v)", key, got[key], want, got)
 		}
 	}
-	if at, ok := got["at"].(float64); !ok || at <= 0 {
-		t.Fatalf("at = %v, want a millisecond timestamp", got["at"])
+	if _, present := got["at"]; present {
+		t.Fatalf("dead field at must not be emitted on wire: %v", got)
 	}
 	if _, present := got["tool"]; present {
 		t.Fatalf("empty fields should be omitted: %v", got)
@@ -209,5 +210,79 @@ func TestEventTextIsCappedNotCutToSummaryLength(t *testing.T) {
 	}
 	if event.Agent != "omo" {
 		t.Fatalf("agent = %q", event.Agent)
+	}
+}
+
+func TestWireContractV1MatchesSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "contracts", "magpie-event-v1.json"))
+	if err != nil {
+		t.Fatalf("read shared v1 contract fixture: %v", err)
+	}
+	var fixture struct {
+		ProtocolVersion int `json:"protocolVersion"`
+		ValidCases      []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Agent   string `json:"agent"`
+				Event   string `json:"event"`
+				Session string `json:"session"`
+				CWD     string `json:"cwd"`
+				Origin  string `json:"origin"`
+				Tool    string `json:"tool"`
+				Detail  string `json:"detail"`
+				Model   string `json:"model"`
+			} `json:"input"`
+			Wire map[string]any `json:"wire"`
+		} `json:"validCases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(fixture.ValidCases) == 0 {
+		t.Fatal("fixture validCases must not be empty")
+	}
+	for _, tc := range fixture.ValidCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			ev := EventFromDomain(notify.Event{
+				Agent:     tc.Input.Agent,
+				Event:     tc.Input.Event,
+				SessionID: tc.Input.Session,
+				Workspace: tc.Input.CWD,
+				Tool:      tc.Input.Tool,
+				Detail:    tc.Input.Detail,
+				Model:     tc.Input.Model,
+			})
+			if ev.V != fixture.ProtocolVersion {
+				t.Fatalf("EventFromDomain().V = %d, fixture protocolVersion = %d", ev.V, fixture.ProtocolVersion)
+			}
+			if ev.Origin != Origin() {
+				t.Fatalf("EventFromDomain().Origin = %q, want %q", ev.Origin, Origin())
+			}
+			ev.Origin = tc.Input.Origin
+			data, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("marshal event: %v", err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("unmarshal event: %v", err)
+			}
+			if _, hasAt := got["at"]; hasAt {
+				t.Fatalf("wire payload leaked dead field at: %v", got)
+			}
+			if !reflect.DeepEqual(got, tc.Wire) {
+				t.Fatalf("wire JSON mismatch:\n got: %#v\nwant: %#v", got, tc.Wire)
+			}
+		})
+	}
+}
+
+func TestEventFromDomainFallsBackForUnknownAgent(t *testing.T) {
+	ev := EventFromDomain(notify.Event{
+		Agent: " Cursor ",
+		Event: "run_completed",
+	})
+	if ev.Agent != "cursor" {
+		t.Fatalf("EventFromDomain(unknown agent).Agent = %q, want %q", ev.Agent, "cursor")
 	}
 }

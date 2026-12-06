@@ -2,17 +2,22 @@
 // 回合判定的回归测试在 turns.upstream.test.mjs。
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
-import { request as httpRequest } from "node:http"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { createServer, request as httpRequest } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import vm from "node:vm"
 import { onRequest, onResponse, onSignIn, reset, settled } from "../notify.hooks.mjs"
-import { emit, reset as resetHub } from "../hub.mjs"
-import { options, activeChannels, wecomWebhookOK } from "../options.mjs"
+import { emit, HOOK_REPORTS_FAILURE, reset as resetHub } from "../hub.mjs"
+import { options, activeChannels, CHANNEL_SCHEMAS, EVENTS, validateChannel } from "../options.mjs"
 import { build, plain, cut, originOf, originLabel, resetDistro } from "../message.mjs"
-import { send, setChannel, cutBytes } from "../channels.mjs"
-import { request as toastRequest, setRunner } from "../toast.mjs"
-import { startService, parseEvent, storedOptions, TOKEN_HEADER } from "../service.mjs"
+import { send, setChannel, registerChannel, registeredChannels } from "../channels.mjs"
+import { buildRequest as buildToastRequest, policyForEvent as toastPolicyForEvent, request as toastRequest, setRunner } from "../toast.mjs"
+import { startService, parseEvent, probeHealth, PROTOCOL_VERSION, TOKEN_HEADER, WIRE_KINDS } from "../service.mjs"
+import { createHostOptions, storedOptions } from "../host-options.mjs"
+import { createLifecycle, stopService, PEER_POLL_MS, FOREIGN_BACKOFF_MS } from "../lifecycle.mjs"
+import eventSchemaModule from "../page/events-schema.js"
+import * as pluginEntry from "../index.mjs"
 
 const HOOK = "http://127.0.0.1:9/cgi-bin/webhook/send?key=test"
 const both = { channels: { toast: { enabled: true }, wecom: { enabled: true, webhook: HOOK } } }
@@ -62,14 +67,36 @@ test("package.json 给出的示例选项与默认行为一致", () => {
   expect(options(pkg.magpie.options)).toEqual(options(undefined))
 })
 
-test("企业微信只接受群机器人地址；地址不对或没填就不发", () => {
-  expect(wecomWebhookOK("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc")).toBe(true)
-  expect(wecomWebhookOK("https://qyapi.weixin.qq.com/cgi-bin/webhook/send")).toBe(false)
-  expect(wecomWebhookOK("https://example.com/cgi-bin/webhook/send?key=abc")).toBe(false)
-  expect(wecomWebhookOK("http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc")).toBe(false)
-  expect(wecomWebhookOK("")).toBe(false)
-  const o = options({ channels: { wecom: { enabled: true, webhook: "https://example.com/hook" } } })
+test("渠道注册表与共享 schema 一一对齐，未知渠道和未知字段归一化后原样透传", () => {
+  expect(registeredChannels()).toEqual(CHANNEL_SCHEMAS.map((s) => s.id))
+  const o = options({
+    channels: {
+      wecom: { enabled: false, webhook: "  ", extraFlag: 1 },
+      customLegacy: { enabled: true, endpoint: "https://example.com" },
+    },
+  })
+  expect(o.channels.wecom).toEqual({ enabled: false, webhook: "", extraFlag: 1 })
+  expect(o.channels.customLegacy).toEqual({ enabled: true, endpoint: "https://example.com" })
   expect(activeChannels(o)).toEqual(["toast"])
+})
+
+test("企业微信校验与 enabled 开关分离：地址缺失或非法时保留 enabled，但排除出活跃渠道", () => {
+  expect(validateChannel("wecom", { webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc" })).toMatchObject({ ok: true })
+  expect(validateChannel("wecom", { webhook: "http://127.0.0.1:9999/hook" })).toMatchObject({ ok: true })
+  expect(validateChannel("wecom", { webhook: "" })).toMatchObject({ ok: false, reason: "missing", field: "webhook" })
+  expect(validateChannel("wecom", { webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send" })).toMatchObject({ ok: false, reason: "invalid", field: "webhook" })
+  expect(validateChannel("wecom", { webhook: "https://example.com/cgi-bin/webhook/send?key=abc" })).toMatchObject({ ok: false, reason: "invalid", field: "webhook" })
+  expect(validateChannel("wecom", { webhook: "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc" })).toMatchObject({ ok: false, reason: "invalid", field: "webhook" })
+  expect(validateChannel("wecom", { webhook: "https://user:pass@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc" })).toMatchObject({ ok: false, reason: "invalid", field: "webhook" })
+
+  const bad = options({ channels: { wecom: { enabled: true, webhook: "https://example.com/hook" } } })
+  expect(bad.channels.wecom.enabled).toBe(true)
+  expect(bad.channels.wecom.webhook).toBe("https://example.com/hook")
+  expect(activeChannels(bad)).toEqual(["toast"])
+
+  const missing = options({ channels: { wecom: { enabled: true, webhook: "" } } })
+  expect(missing.channels.wecom.enabled).toBe(true)
+  expect(activeChannels(missing)).toEqual(["toast"])
 })
 
 test("总开关关掉后没有任何渠道；乱填的值回到默认", () => {
@@ -99,11 +126,28 @@ test("截断按码点算，不拆开表情", () => {
   expect(cut("短", 5)).toBe("短")
 })
 
-test("完成通知：标题带项目，正文是用时、模型、来源和纯文本回复", () => {
-  const m = build({ agent: "claude", kind: "run_completed", cwd: "/home/me/code/demo", origin: "wsl:Ubuntu-24.04", model: "claude-opus", ms: 12 * 60_000, text: "**全部**通过" }, options({}))
+test("完成通知：同时提供基准纯文本视图与完整结构化事件元数据", () => {
+  const m = build({ source: "hook", agent: "claude", kind: "run_completed", cwd: "/home/me/code/demo", origin: "wsl:Ubuntu-24.04", model: "claude-opus", ms: 12 * 60_000, text: "**全部**通过" }, options({}))
   expect(m.emoji).toBe("✅")
   expect(m.title).toBe("Claude Code 完成 · demo")
   expect(m.body).toBe("用时 12 分钟\n模型：claude-opus\n来源：WSL · Ubuntu-24.04\n\n全部通过")
+  expect(m).toMatchObject({
+    kind: "run_completed",
+    source: "hook",
+    lang: "zh",
+    agent: "claude",
+    agentName: "Claude Code",
+    kindLabel: "完成",
+    project: "demo",
+    cwd: "/home/me/code/demo",
+    origin: "wsl:Ubuntu-24.04",
+    originLabel: "WSL · Ubuntu-24.04",
+    model: "claude-opus",
+    tool: "",
+    durationMs: 12 * 60_000,
+    text: "全部通过",
+    account: null,
+  })
 })
 
 test("等待授权：没有用时，带工具名", () => {
@@ -133,38 +177,67 @@ test("来源按工作目录形态推断", () => {
 // ---- 渠道 ----
 test("企业微信发的是 text 纯文本消息，不是 markdown", async () => {
   setChannel("wecom")
-  const realFetch = globalThis.fetch
   const calls = []
-  globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return Response.json({ errcode: 0, errmsg: "ok" }) }
-  try {
-    const m = build({ agent: "claude", kind: "run_completed", cwd: "/w/demo", origin: "windows", ms: 60_000, text: "# 标题\n**好**" }, options({}))
-    expect(await send("wecom", { webhook: HOOK }, m)).toEqual({ ok: true })
-    expect(calls).toHaveLength(1)
-    expect(calls[0].url).toBe(HOOK)
-    const body = JSON.parse(calls[0].init.body)
-    expect(body).toEqual({ msgtype: "text", text: { content: "✅ Claude Code 完成 · demo\n用时 1 分钟\n来源：Windows\n\n标题 好" } })
-  } finally { globalThis.fetch = realFetch }
+  const fakeFetch = async (url, init) => { calls.push({ url: String(url), init }); return Response.json({ errcode: 0, errmsg: "ok" }) }
+  const m = build({ agent: "claude", kind: "run_completed", cwd: "/w/demo", origin: "windows", ms: 60_000, text: "# 标题\n**好**" }, options({}))
+  expect(await send("wecom", { webhook: HOOK }, m, { fetch: fakeFetch })).toEqual({ ok: true })
+  expect(calls).toHaveLength(1)
+  expect(calls[0].url).toBe(HOOK)
+  const body = JSON.parse(calls[0].init.body)
+  expect(body).toEqual({ msgtype: "text", text: { content: "✅ Claude Code 完成 · demo\n用时 1 分钟\n来源：Windows\n\n标题 好" } })
 })
 
-test("企业微信报错时不回显 Webhook 地址", async () => {
+test("企业微信报错时不回显 Webhook 地址，且超时与非法响应有清晰错误分类", async () => {
   setChannel("wecom")
-  const realFetch = globalThis.fetch
   const m = build({ agent: "claude", kind: "test" }, options({}))
-  try {
-    globalThis.fetch = async () => { throw new Error(`connect failed ${HOOK}`) }
-    expect(await send("wecom", { webhook: HOOK }, m)).toEqual({ ok: false, error: "request failed" })
-    globalThis.fetch = async () => Response.json({ errcode: 93000, errmsg: `invalid webhook url ${HOOK}` })
-    expect(await send("wecom", { webhook: HOOK }, m)).toEqual({ ok: false, error: "errcode 93000" })
-    globalThis.fetch = async () => new Response("nope", { status: 502 })
-    expect(await send("wecom", { webhook: HOOK }, m)).toEqual({ ok: false, error: "http 502" })
-  } finally { globalThis.fetch = realFetch }
+  const via = (fetch) => send("wecom", { webhook: HOOK }, m, { fetch })
+
+  expect(await via(async () => { throw new Error(`connect failed ${HOOK}`) })).toEqual({ ok: false, error: "request failed" })
+  expect(await via(async () => { const e = new Error("aborted"); e.name = "TimeoutError"; throw e })).toEqual({ ok: false, error: "timeout" })
+  expect(await via(async () => Response.json({ errcode: 93000, errmsg: `invalid webhook url ${HOOK}` }))).toEqual({ ok: false, error: "errcode 93000" })
+  expect(await via(async () => new Response("nope", { status: 502 }))).toEqual({ ok: false, error: "http 502" })
+  expect(await via(async () => new Response("not-json", { status: 200 }))).toEqual({ ok: false, error: "invalid response" })
 })
 
-test("企业微信正文按 2048 字节截断，不拆开汉字", () => {
-  const out = cutBytes("汉".repeat(1000), 2048)
-  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048)
-  expect(out.endsWith("…")).toBe(true)
-  expect(out).not.toContain("\uFFFD")
+test("企业微信长正文在 send 接口处按 2048 字节截断且不拆开汉字", async () => {
+  setChannel("wecom")
+  const calls = []
+  const fakeFetch = async (_url, init) => { calls.push(JSON.parse(init.body)); return Response.json({ errcode: 0 }) }
+  const m = build({ agent: "claude", kind: "run_completed", text: "汉".repeat(1000) }, options({ maxTextLength: 2000 }))
+  expect(await send("wecom", { webhook: HOOK }, m, { fetch: fakeFetch })).toEqual({ ok: true })
+  const content = calls[0].text.content
+  expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(2048)
+  expect(content.endsWith("…")).toBe(true)
+  expect(content).not.toContain("\uFFFD")
+})
+
+test("渠道注册表提供受控 HTTP 传输并可在 seam 出口兜底脱敏凭据", async () => {
+  const calls = []
+  registerChannel("fake-http", async (cfg, m, ctx) => {
+    const res = await ctx.postJson(cfg.url, { kind: m.kind, agent: m.agentName, title: m.title }, {
+      headers: { authorization: `Bearer ${cfg.token}` },
+      parseJson: false,
+    })
+    return res.ok ? { ok: true } : res
+  })
+  registerChannel("leaky-wecom", async (cfg) => ({ ok: false, error: `failed posting to ${cfg.webhook}` }))
+  try {
+    const m = build({ source: "hook", agent: "codex", kind: "permission_required", cwd: "/w/app", tool: "Bash" }, options({}))
+    const fakeFetch = async (url, init) => { calls.push({ url, init }); return new Response("", { status: 204 }) }
+    expect(await send("fake-http", { url: "https://ntfy.example/topic", token: "tok-secret" }, m, { fetch: fakeFetch })).toEqual({ ok: true })
+    expect(calls[0].url).toBe("https://ntfy.example/topic")
+    expect(calls[0].init.headers.authorization).toBe("Bearer tok-secret")
+    expect(JSON.parse(calls[0].init.body)).toEqual({ kind: "permission_required", agent: "Codex", title: "Codex 等待授权 · app" })
+
+    // 即使 adapter 错误消息里意外拼进 URL 或 secret 字段，send() 出口也必须脱敏
+    const leaked = await send("leaky-wecom", { webhook: HOOK }, m)
+    expect(leaked.ok).toBe(false)
+    expect(leaked.error).not.toContain(HOOK)
+    expect(leaked.error).not.toContain("key=test")
+  } finally {
+    registerChannel("fake-http")
+    registerChannel("leaky-wecom")
+  }
 })
 
 test("Toast：文本进 XML 时转义，正文只有文字不放图片，底部一行是项目和来源，每个 Agent 有自己的通知身份", () => {
@@ -172,6 +245,7 @@ test("Toast：文本进 XML 时转义，正文只有文字不放图片，底部�
   const r = toastRequest(m)
   expect(r.AppID).toBe("AgentNotify.Desktop.Codex")
   expect(r.DisplayName).toBe("Codex Notify")
+  expect(r.ExpirationSeconds).toBe(300)
   // Agent 的图标只随通知身份走（顶部来源名旁的小图标），不进正文
   expect(r.IconFile).toMatch(/^[0-9a-f]{64}\.png$/)
   expect(r.Icon.length).toBeGreaterThan(0)
@@ -181,6 +255,58 @@ test("Toast：文本进 XML 时转义，正文只有文字不放图片，底部�
   expect(r.XML).not.toContain("\u0001")
   expect(r.XML).toContain('<text placement="attribution">a&amp;b · WSL · Ubuntu-24.04</text>')
   expect(toastRequest(build({ agent: "gemini", kind: "test" }, options({}))).AppID).toBe("AgentNotify.Desktop")
+})
+
+test("Toast：策略模型支持自定义 scenario 与过期时长，空 attribution 省略且与 Go 端共享脚本/图标/身份契约", () => {
+  expect(toastPolicyForEvent("permission_required")).toEqual({
+    duration: "long",
+    scenario: "",
+    expirationSeconds: 300,
+    audioSrc: "ms-winsoundevent:Notification.Default",
+  })
+
+  const custom = buildToastRequest({
+    agent: "claude",
+    kind: "permission_required",
+    title: "等待\u0000授权",
+    body: "请确认\uFFFE操作",
+    attribution: "   ",
+    policy: { duration: "short", scenario: "urgent", expirationSeconds: 1800 },
+  })
+  expect(custom.ExpirationSeconds).toBe(1800)
+  expect(custom.XML).toContain('<toast duration="short" scenario="urgent">')
+  expect(custom.XML).toContain("<text>等待授权</text><text>请确认操作</text>")
+  expect(custom.XML).not.toContain('placement="attribution"')
+
+  // monorepo 跨端契约守卫：独立 npm 安装环境找不到上层 internal/ 时跳过
+  const goPS1Url = new URL("../../internal/notify/toast.ps1", import.meta.url)
+  if (!existsSync(goPS1Url)) return
+  const norm = (s) => s.replace(/\r\n/g, "\n")
+  const pluginPS1 = readFileSync(new URL("../toast.ps1", import.meta.url), "utf8")
+  const goPS1 = readFileSync(goPS1Url, "utf8")
+  expect(norm(pluginPS1)).toBe(norm(goPS1))
+
+  const goIconsDir = new URL("../../internal/notify/icons/", import.meta.url)
+  const jsIconsDir = new URL("../icons/", import.meta.url)
+  const goPngs = readdirSync(goIconsDir).filter((f) => f.endsWith(".png")).sort()
+  const jsPngs = readdirSync(jsIconsDir).filter((f) => f.endsWith(".png")).sort()
+  expect(jsPngs).toEqual(goPngs)
+  for (const name of goPngs) {
+    const goHash = createHash("sha256").update(readFileSync(new URL(name, goIconsDir))).digest("hex")
+    const jsHash = createHash("sha256").update(readFileSync(new URL(name, jsIconsDir))).digest("hex")
+    expect(jsHash).toBe(goHash)
+  }
+
+  // 校验 Go 静态目录 internal/config/agents.go 中的每个桌面身份均与插件端完全对齐
+  const agentsGo = readFileSync(new URL("../../internal/config/agents.go", import.meta.url), "utf8")
+  const matches = [...agentsGo.matchAll(/ID:\s*"([^"]+)"[\s\S]*?DesktopAppSuffix:\s*"([^"]+)"[\s\S]*?DesktopName:\s*"([^"]+)"/g)]
+  expect(matches.length).toBeGreaterThanOrEqual(3)
+  for (const [, id, suffix, name] of matches) {
+    const req = buildToastRequest({ agent: id, title: "t", body: "b" })
+    expect(req.AppID).toBe(`AgentNotify.Desktop.${suffix}`)
+    expect(req.DisplayName).toBe(name)
+    expect(req.IconFile).toMatch(/^[0-9a-f]{64}\.png$/)
+  }
 })
 
 test("Toast：请求以 Base64 走 stdin，命令行里只有固定脚本", async () => {
@@ -440,14 +566,22 @@ test("没发出去的事件带原因记进日志；回合开始不记，被忽�
   }
 })
 
-test("账号掉登录走同样的渠道，冷却期内只发一次", async () => {
+test("账号掉登录走同样的渠道与统一通知形状，冷却期内只发一次", async () => {
   const ev = { provider: "codex", providerName: "Codex", account: "me@example.com", state: "signed-out" }
   onSignIn(ev, { options: both })
   onSignIn(ev, { options: both })
   await settled()
   expect(sent).toHaveLength(2)
-  expect(sent[0].m.title).toBe("Codex 账号 me@example.com 已登出")
-  expect(sent[0].m.body).toBe("请在 magpie 中重新登录。")
+  expect(sent[0].m).toMatchObject({
+    emoji: "⚠️",
+    title: "Codex 账号 me@example.com 已登出",
+    body: "请在 magpie 中重新登录。",
+    kind: "account",
+    source: "account",
+    lang: "zh",
+    agent: "",
+    account: { provider: "Codex", account: "me@example.com", state: "signed-out", days: 0 },
+  })
   onSignIn(ev, { options: { ...both, accounts: false } })
   await settled()
   expect(sent).toHaveLength(2)
@@ -463,6 +597,33 @@ test("上报的事件逐字段校验", () => {
   expect(parseEvent({ v: 1, event: "run_completed" })).toBeNull()
   expect(parseEvent({ v: 1, event: "test" })).not.toBeNull()
   expect(parseEvent([])).toBeNull()
+})
+
+test("事件 schema 与 Go↔插件 v1 共享契约夹具严格对齐", () => {
+  // 模块内自洽性：页面选项集、默认集与可订阅集均由 events-schema.js 唯一驱动
+  expect(EVENTS).toEqual([...eventSchemaModule.EVENTS])
+  expect(WIRE_KINDS).toEqual([...eventSchemaModule.WIRE_EVENT_KINDS])
+  expect(new Set(eventSchemaModule.EVENT_PAGE_ITEMS.map((e) => e.id))).toEqual(new Set(EVENTS))
+  expect(eventSchemaModule.EVENT_EMOJI.account).toBe(eventSchemaModule.SPECIAL_EVENTS.account.emoji)
+
+  const contractUrl = new URL("../../contracts/magpie-event-v1.json", import.meta.url)
+  if (!existsSync(contractUrl)) return
+  const fixture = JSON.parse(readFileSync(contractUrl, "utf8"))
+  expect(PROTOCOL_VERSION).toBe(fixture.protocolVersion)
+  expect([...EVENTS]).toEqual(fixture.subscribableEvents)
+  expect([...eventSchemaModule.DEFAULT_EVENTS]).toEqual(fixture.defaultSelectedEvents)
+  expect([...WIRE_KINDS]).toEqual(fixture.wireEvents)
+  expect([...eventSchemaModule.TIMED_EVENTS]).toEqual(fixture.timedEvents)
+  expect([...eventSchemaModule.TURN_END_EVENTS]).toEqual(fixture.turnEndEvents)
+  expect([...HOOK_REPORTS_FAILURE]).toEqual(fixture.hookReportsFailureAgents)
+
+  for (const tc of fixture.validCases) {
+    expect("at" in tc.wire).toBe(false)
+    expect(parseEvent(tc.wire)).toEqual(tc.expectedParsed)
+  }
+  for (const tc of fixture.invalidCases) {
+    expect(parseEvent(tc.wire)).toBeNull()
+  }
 })
 
 test("服务只认带口令的本机 JSON 请求，并把端口和口令写进端点文件", async () => {
@@ -499,8 +660,10 @@ test("服务只认带口令的本机 JSON 请求，并把端口和口令写进�
     expect(sent).toHaveLength(2)
     expect(sent[0].m.title).toBe("Codex 等待授权 · demo")
 
-    // 重启后沿用同一个口令，已安装的 hook 不用重配
+    // 原子落盘不留临时文件；关闭后保留端点文件并复用口令，已安装的 hook 不用重配
+    expect(readdirSync(join(home, ".agent-notify"))).toEqual(["magpie-endpoint.json"])
     await svc.close()
+    expect(existsSync(join(home, ".agent-notify", "magpie-endpoint.json"))).toBe(true)
     const again = await startService({ port: 0, home, getOptions: () => both })
     expect(again.token).toBe(endpoint.token)
     await again.close()
@@ -510,42 +673,542 @@ test("服务只认带口令的本机 JSON 请求，并把端口和口令写进�
   }
 })
 
-test("服务从 magpie 的 plugins.json 读自己的选项，改了就能读到新值", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agent-notify-magpie-"))
-  const file = join(dir, "plugins.json")
-  const write = (plugins, at) => { writeFileSync(file, JSON.stringify({ plugins })); utimesSync(file, at, at) }
+test("probeHealth 区分本插件、非插件服务与关闭端口；过期 signal 不写端点文件", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agent-notify-probe-"))
+  const svc = await startService({ port: 0, home, getOptions: () => both })
+  const foreign = createServer((_req, res) => { res.writeHead(200); res.end("ok") })
+  await new Promise((resolve) => foreign.listen(0, "127.0.0.1", resolve))
+  const foreignPort = foreign.address().port
   try {
-    expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toBeUndefined() // 文件还不存在
+    expect(await probeHealth(svc.port)).toBe(true)
+    expect(await probeHealth(foreignPort)).toBe(false)
+    const closedPort = svc.port
+    await svc.close()
+    expect(await probeHealth(closedPort)).toBe(false)
+    expect(await probeHealth(0)).toBe(false)
+
+    // 预取消的 signal 直接放弃绑定且不写端点文件
+    const abortedHome = mkdtempSync(join(tmpdir(), "agent-notify-abort-"))
+    try {
+      const ac = new AbortController()
+      ac.abort()
+      expect(await startService({ port: 0, home: abortedHome, signal: ac.signal })).toBeNull()
+      expect(existsSync(join(abortedHome, ".agent-notify", "magpie-endpoint.json"))).toBe(false)
+    } finally {
+      rmSync(abortedHome, { recursive: true, force: true })
+    }
+  } finally {
+    await svc.close().catch(() => {})
+    await new Promise((resolve) => foreign.close(() => resolve()))
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("host-options 从 plugins.json 读选项：精准匹配包名/路径、同毫秒 size 变更失效、实例隔离", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-notify-magpie-"))
+  const dir2 = mkdtempSync(join(tmpdir(), "agent-notify-magpie2-"))
+  const file = join(dir, "plugins.json")
+  const file2 = join(dir2, "plugins.json")
+  const write = (plugins, at, target = file) => { writeFileSync(target, JSON.stringify({ plugins })); utimesSync(target, at, at) }
+  try {
+    expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toBeUndefined()
     write([{ spec: "@guotree/magpie-websearch@latest", options: { a: 1 } }, { spec: "/opt/plugins/agent-notify/magpie-plugin", options: { lang: "en" } }], 1000)
     expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toEqual({ lang: "en" })
-    write([{ spec: "/opt/plugins/agent-notify/magpie-plugin", options: { lang: "zh" } }], 2000)
-    expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toEqual({ lang: "zh" })
+    // 同一时间戳（同毫秒）但内容字节长度变了：size 变化必须让缓存失效
+    write([{ spec: "/opt/plugins/agent-notify/magpie-plugin", options: { lang: "zh", minSeconds: 12 } }], 1000)
+    expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toEqual({ lang: "zh", minSeconds: 12 })
     // Windows 上原位加载 WSL 里的目录：UNC 路径，大小写和斜杠方向都可能不同
     write([{ spec: "\\\\wsl.localhost\\Ubuntu-24.04\\home\\me\\agent-notify\\magpie-plugin", options: { minSeconds: 5 } }], 3000)
     expect(await storedOptions(dir, "//WSL.localhost/Ubuntu-24.04/home/me/agent-notify/magpie-plugin/")).toEqual({ minSeconds: 5 })
-    // 从 npm 装的：按包名认
-    write([{ spec: "agent-notify-magpie@latest", options: { port: 4000 } }], 4000)
+    // npm 包名匹配：精确等于或带 @ 版本号，拒绝同前缀其他包
+    write([{ spec: "agent-notify-magpie-other@latest", options: { port: 9999 } }], 4000)
+    expect(await storedOptions(dir, "/somewhere/else")).toBeUndefined()
+    write([{ spec: "agent-notify-magpie", options: { port: 4001 } }], 4100)
+    expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4001 })
+    write([{ spec: "agent-notify-magpie@latest", options: { port: 4000 } }], 4200)
     expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4000 })
     // 没设过选项，或列表里没有本插件
     write([{ spec: "agent-notify-magpie@latest" }, { spec: "other", options: { x: 1 } }], 5000)
     expect(await storedOptions(dir, "/somewhere/else")).toBeUndefined()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+
+    // 独立实例缓存隔离 + 文件损坏后重建能立刻读到新值
+    const storeA = createHostOptions({ dir, self: "/a" })
+    const storeB = createHostOptions({ dir: dir2, self: "/b" })
+    write([{ spec: "/a", options: { lang: "en" } }], 6000, file)
+    write([{ spec: "/b", options: { lang: "zh" } }], 6000, file2)
+    expect(await storeA.read()).toEqual({ lang: "en" })
+    expect(await storeB.read()).toEqual({ lang: "zh" })
+    writeFileSync(file, "{bad json")
+    expect(await storeA.read()).toBeUndefined()
+    write([{ spec: "/a", options: { lang: "zh" } }], 6000, file)
+    expect(await storeA.read()).toEqual({ lang: "zh" })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir2, { recursive: true, force: true })
+  }
 })
 
-test("配置页随包发布，不联网、没有内联脚本，默认值与 options.mjs 一致", () => {
+// ---- 生命周期状态机：纯假 seam 验证零阻塞启动、后台接管、端口切换与停止 ----
+function createFakeLifecycleTimers() {
+  const scheduled = []
+  return {
+    scheduled,
+    timers: {
+      later(fn, ms) {
+        const entry = { fn, ms, cancelled: false }
+        scheduled.push(entry)
+        return entry
+      },
+      cancel(entry) {
+        if (entry) entry.cancelled = true
+      },
+    },
+    active() {
+      return scheduled.filter((t) => !t.cancelled)
+    },
+    async fireNext() {
+      const next = scheduled.find((t) => !t.cancelled)
+      if (!next) throw new Error("no active timer")
+      next.cancelled = true
+      await next.fn()
+      // 等定时器里的异步微任务链落完
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      return next.ms
+    },
+  }
+}
+
+const flushMicrotasks = async (n = 8) => { for (let i = 0; i < n; i++) await Promise.resolve() }
+const eaddrinuse = () => Object.assign(new Error("address in use"), { code: "EADDRINUSE" })
+
+test("lifecycle：端口空闲时一次绑定就绪，同端口重入只更新最新选项不重复绑定", async () => {
+  const logs = []
+  let starts = 0
+  let capturedGetOptions = null
+  let stored = undefined
+  const closed = []
+  const ft = createFakeLifecycleTimers()
+  const lc = createLifecycle({
+    start: async ({ port, getOptions }) => {
+      starts++
+      capturedGetOptions = getOptions
+      return { port, close: async () => { closed.push(port) } }
+    },
+    probe: async () => false,
+    readOptions: async () => stored,
+    timers: ft.timers,
+    log: (line) => logs.push(line),
+  })
+
+  const s1 = await lc.ensure({ port: 3497, lang: "zh" })
+  expect(s1.port).toBe(3497)
+  expect(lc.status()).toEqual({ state: "listening", port: 3497, listening: true })
+  expect(starts).toBe(1)
+  expect(logs).toEqual(["service listening port=3497"])
+
+  // 同端口重入不重新绑定，但最新选项生效；若 readOptions 有值则优先用 readOptions
+  const s2 = await lc.ensure({ port: 3497, lang: "en" })
+  expect(s2).toBe(s1)
+  expect(starts).toBe(1)
+  expect(await capturedGetOptions()).toEqual({ port: 3497, lang: "en" })
+  stored = { port: 3497, lang: "zh", minSeconds: 9 }
+  expect(await capturedGetOptions()).toEqual(stored)
+
+  await lc.stop()
+  expect(closed).toEqual([3497])
+  expect(lc.status()).toEqual({ state: "idle", port: null, listening: false })
+})
+
+test("lifecycle：旧宿主占端口（peer）时 ensure 零等待返回，后台每 3s 探测并在让出后立刻接管", async () => {
+  const logs = []
+  const ft = createFakeLifecycleTimers()
+  let peerAlive = true
+  let startCalls = 0
+  let probeCalls = 0
+  let releaseFirstProbe
+  const firstProbeGate = new Promise((r) => { releaseFirstProbe = r })
+
+  const lc = createLifecycle({
+    start: async ({ port }) => {
+      startCalls++
+      if (peerAlive) throw eaddrinuse()
+      return { port, close: async () => {} }
+    },
+    probe: async () => {
+      probeCalls++
+      if (probeCalls === 1) await firstProbeGate
+      return peerAlive
+    },
+    readOptions: async () => undefined,
+    timers: ft.timers,
+    log: (line) => logs.push(line),
+  })
+
+  // ensure 绝不等待 probe 或退避，哪怕 probe 还没返回也已立刻完成
+  expect(await lc.ensure({ port: 3497 })).toBeNull()
+  expect(lc.status()).toEqual({ state: "takeover", port: 3497, listening: false })
+  expect(startCalls).toBe(1)
+
+  // 同端口再次调用不会重复起定时器或重新绑定
+  expect(await lc.ensure({ port: 3497 })).toBeNull()
+  expect(startCalls).toBe(1)
+
+  releaseFirstProbe()
+  await flushMicrotasks()
+  expect(logs).toEqual(["service takeover port=3497 holder=peer"])
+  expect(ft.active().map((t) => t.ms)).toEqual([PEER_POLL_MS])
+
+  // 旧宿主仍在服务：周期只探测 /health，不空建监听，也不重复刷日志
+  expect(await ft.fireNext()).toBe(PEER_POLL_MS)
+  expect(startCalls).toBe(1)
+  expect(probeCalls).toBe(2)
+  expect(logs).toEqual(["service takeover port=3497 holder=peer"])
+
+  // 旧宿主让出端口：探测为 false 后立刻绑定接手
+  peerAlive = false
+  expect(await ft.fireNext()).toBe(PEER_POLL_MS)
+  expect(startCalls).toBe(2)
+  expect(lc.status()).toEqual({ state: "listening", port: 3497, listening: true })
+  expect(ft.active()).toHaveLength(0)
+  expect(logs).toEqual([
+    "service takeover port=3497 holder=peer",
+    "service listening port=3497",
+  ])
+})
+
+test("lifecycle：外部占用（foreign）走指数退避封顶且不刷屏，转为 peer 时切回 3s 探测", async () => {
+  const logs = []
+  const ft = createFakeLifecycleTimers()
+  let holder = "foreign" // "foreign" | "peer" | "free"
+
+  const lc = createLifecycle({
+    start: async ({ port }) => {
+      if (holder !== "free") throw eaddrinuse()
+      return { port, close: async () => {} }
+    },
+    probe: async () => holder === "peer",
+    readOptions: async () => undefined,
+    timers: ft.timers,
+    log: (line) => logs.push(line),
+  })
+
+  await lc.ensure({ port: 3497 })
+  await flushMicrotasks()
+  expect(logs).toEqual(["service takeover port=3497 holder=foreign"])
+
+  const observedDelays = []
+  for (let i = 0; i < FOREIGN_BACKOFF_MS.length + 1; i++) {
+    observedDelays.push(await ft.fireNext())
+  }
+  expect(observedDelays).toEqual([...FOREIGN_BACKOFF_MS, FOREIGN_BACKOFF_MS[FOREIGN_BACKOFF_MS.length - 1]])
+  expect(logs).toEqual(["service takeover port=3497 holder=foreign"]) // 连续失败零刷屏
+
+  // 占用者切换为另一个本插件实例：日志记录状态跃迁，切回 3s peer 探测
+  holder = "peer"
+  await ft.fireNext()
+  expect(logs).toEqual([
+    "service takeover port=3497 holder=foreign",
+    "service takeover port=3497 holder=peer",
+  ])
+  expect(ft.active().map((t) => t.ms)).toEqual([PEER_POLL_MS])
+
+  // 端口释放后成功接管
+  holder = "free"
+  await ft.fireNext()
+  expect(lc.status()).toEqual({ state: "listening", port: 3497, listening: true })
+})
+
+test("lifecycle：端口切换与连续切换立即代际取消，不等待旧重试且不产生双监听", async () => {
+  const logs = []
+  const ft = createFakeLifecycleTimers()
+  const signals = new Map()
+  const closed = []
+  let resolveSlow3498
+
+  const lc = createLifecycle({
+    start: async ({ port, signal }) => {
+      signals.set(port, signal)
+      if (port === 3497) throw eaddrinuse()
+      if (port === 3498) {
+        await new Promise((r) => { resolveSlow3498 = r })
+        return { port: 3498, close: async () => { closed.push(3498) } }
+      }
+      return { port, close: async () => { closed.push(port) } }
+    },
+    probe: async () => true,
+    readOptions: async () => undefined,
+    timers: ft.timers,
+    log: (line) => logs.push(line),
+  })
+
+  // 3497 进入接管并挂起 3s 定时器
+  await lc.ensure({ port: 3497 })
+  await flushMicrotasks()
+  expect(ft.active()).toHaveLength(1)
+
+  // 切到 3498（挂在慢启动中），旧 3497 定时器和 signal 立即取消
+  const p3498 = lc.ensure({ port: 3498 })
+  expect(signals.get(3497).aborted).toBe(true)
+  expect(ft.active()).toHaveLength(0)
+
+  // 3498 还没完成时再切到 3499：3499 立刻就绪，不卡在 3498
+  const s3499 = await lc.ensure({ port: 3499 })
+  expect(signals.get(3498).aborted).toBe(true)
+  expect(s3499.port).toBe(3499)
+  expect(lc.status()).toEqual({ state: "listening", port: 3499, listening: true })
+
+  // 晚到的 3498 解析出来后必须被立即关闭，绝不覆盖 3499
+  resolveSlow3498()
+  expect(await p3498).toBeNull()
+  expect(closed).toEqual([3498])
+  expect(lc.status()).toEqual({ state: "listening", port: 3499, listening: true })
+  expect(logs).toEqual([
+    "service takeover port=3497 holder=peer",
+    "service switch from=3497 to=3498",
+    "service switch from=3498 to=3499",
+    "service listening port=3499",
+  ])
+})
+
+test("lifecycle：非 EADDRINUSE 绑定错误不空转，回绑同端口先等旧关闭完成", async () => {
+  const logs = []
+  const ft = createFakeLifecycleTimers()
+  const events = []
+  let failFatal = true
+  const releaseClose = new Map()
+
+  const lc = createLifecycle({
+    start: async ({ port }) => {
+      events.push(`start:${port}`)
+      if (failFatal) throw Object.assign(new Error("permission denied"), { code: "EACCES" })
+      return {
+        port,
+        close: () => new Promise((r) => {
+          events.push(`closing:${port}`)
+          releaseClose.set(port, () => { events.push(`closed:${port}`); r() })
+        }),
+      }
+    },
+    probe: async () => false,
+    readOptions: async () => undefined,
+    timers: ft.timers,
+    log: (line) => logs.push(line),
+  })
+
+  expect(await lc.ensure({ port: 80 })).toBeNull()
+  expect(lc.status()).toEqual({ state: "idle", port: 80, listening: false })
+  expect(ft.active()).toHaveLength(0)
+  expect(logs).toEqual(["service error port=80 code=EACCES"])
+
+  // 下一次调用恢复正常
+  failFatal = false
+  expect((await lc.ensure({ port: 3497 })).port).toBe(3497)
+  // 切到 3498（不等 3497 的 close），再立刻切回 3497：回绑 3497 时必须等上一次 3497 的 close 完成
+  await lc.ensure({ port: 3498 })
+  const back3497 = lc.ensure({ port: 3497 })
+  await flushMicrotasks()
+  expect(events).toEqual(["start:80", "start:3497", "closing:3497", "start:3498", "closing:3498"])
+
+  // 释放 3497 的关闭后，3497 立刻重新绑定（即使 3498 还没关完也不阻塞）
+  releaseClose.get(3497)()
+  expect((await back3497).port).toBe(3497)
+  expect(events).toEqual(["start:80", "start:3497", "closing:3497", "start:3498", "closing:3498", "closed:3497", "start:3497"])
+
+  // stop() 会等待所有在途关闭全部落完
+  const stopping = lc.stop()
+  await flushMicrotasks()
+  releaseClose.get(3498)()
+  releaseClose.get(3497)()
+  await stopping
+  expect(lc.status()).toEqual({ state: "idle", port: null, listening: false })
+})
+
+test("宿主入口 index.mjs 仅导出 default，端口被占时 server() 立即返回不阻塞", async () => {
+  expect(Object.keys(pluginEntry)).toEqual(["default"])
+  expect(pluginEntry.default.id).toBe("agent-notify")
+  expect(typeof pluginEntry.default.server).toBe("function")
+
+  const blocker = createServer((_req, res) => { res.writeHead(200); res.end("busy") })
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve))
+  const busyPort = blocker.address().port
+  try {
+    const t0 = Date.now()
+    const res = await pluginEntry.default.server({}, { port: busyPort })
+    const elapsed = Date.now() - t0
+    expect(res).toEqual({})
+    expect(elapsed).toBeLessThan(1500)
+  } finally {
+    await stopService()
+    await new Promise((resolve) => blocker.close(() => resolve()))
+  }
+})
+
+// ---- 最小 DOM 桩：直接执行真实 page/channels-schema.js 与 page/app.js 验证页面行为 ----
+function makeNode(tag) {
+  const listeners = new Map()
+  const attrs = new Map()
+  const node = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    id: "",
+    type: "",
+    value: "",
+    placeholder: "",
+    disabled: false,
+    hidden: false,
+    style: {},
+    children: [],
+    _text: "",
+    get textContent() {
+      return this.children.length ? this._text + this.children.map((c) => c.textContent).join("") : this._text
+    },
+    set textContent(v) {
+      this._text = String(v ?? "")
+      if (this._text === "") this.children = []
+    },
+    appendChild(child) { this.children.push(child); return child },
+    append(...kids) { for (const k of kids) this.children.push(k) },
+    setAttribute(k, v) { attrs.set(k, String(v)) },
+    getAttribute(k) { return attrs.get(k) ?? null },
+    addEventListener(ev, fn) {
+      const list = listeners.get(ev) ?? []
+      list.push(fn)
+      listeners.set(ev, list)
+    },
+    dispatch(ev) { for (const fn of listeners.get(ev) ?? []) fn({ target: this }) },
+    findAll(pred, out = []) {
+      if (pred(this)) out.push(this)
+      for (const c of this.children) c.findAll(pred, out)
+      return out
+    },
+  }
+  return node
+}
+
+async function mountPage(initialOptions, initialTheme = { lang: "zh-CN" }) {
+  const root = makeNode("main")
+  const savedCalls = []
+  let themeHandler = null
+  const document = {
+    documentElement: { lang: "zh" },
+    getElementById: (id) => (id === "root" ? root : null),
+    createElement: (tag) => makeNode(tag),
+  }
+  const window = {
+    URL,
+    magpie: {
+      ready: Promise.resolve(initialTheme),
+      onTheme: (fn) => { themeHandler = fn },
+      options: {
+        get: async () => structuredClone(initialOptions),
+        set: async (next) => { savedCalls.push(structuredClone(next)); return structuredClone(next) },
+      },
+    },
+  }
+  const ctx = vm.createContext({ window, document, URL, Object, Array, Number, String, Boolean, JSON, RegExp, Math, Promise })
+  ctx.globalThis = window
+  const schemaSrc = readFileSync(new URL("../page/channels-schema.js", import.meta.url), "utf8")
+  const eventSchemaSrc = readFileSync(new URL("../page/events-schema.js", import.meta.url), "utf8")
+  const appSrc = readFileSync(new URL("../page/app.js", import.meta.url), "utf8")
+  vm.runInContext(schemaSrc, ctx, { filename: "channels-schema.js" })
+  vm.runInContext(eventSchemaSrc, ctx, { filename: "events-schema.js" })
+  vm.runInContext(appSrc, ctx, { filename: "app.js" })
+  await new Promise((r) => setTimeout(r, 0))
+  return { root, document, savedCalls, setTheme: (th) => themeHandler?.(th) }
+}
+
+test("配置页随包发布，无内联脚本、无网络调用，且共享 schema 与打包清单完整", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   expect(pkg.magpie.page.file).toBe("page/index.html")
   expect(pkg.magpie.permissions).toEqual([])
-  for (const pattern of ["page/*.html", "page/*.js", "page/*.css", "icons/*.png"]) expect(pkg.files).toContain(pattern)
+  for (const pattern of ["toast.ps1", "page/*.html", "page/*.js", "page/*.css", "page/package.json", "icons/*.png"]) expect(pkg.files).toContain(pattern)
   const html = readFileSync(new URL("../page/index.html", import.meta.url), "utf8")
   expect(html).toContain('<script src="_magpie/bridge.js"></script>')
+  expect(html).toContain('<script src="channels-schema.js"></script>')
+  expect(html).toContain('<script src="events-schema.js"></script>')
+  expect(html).toContain('<script src="app.js"></script>')
   expect(html).not.toMatch(/<script(?![^>]*\ssrc=)[^>]*>/)
   expect(html).not.toMatch(/\son[a-z]+=/i)
-  const js = readFileSync(new URL("../page/app.js", import.meta.url), "utf8")
-  expect(js).not.toMatch(/\bfetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|innerHTML|\beval\(/)
-  const page = Function(`${js.match(/var DEFAULTS = (\{[\s\S]*?\n  \})/)[1].replace(/^/, "return ")}`)()
-  const mine = options(undefined)
-  for (const key of Object.keys(page)) expect(page[key]).toEqual(key === "channels" ? { toast: { enabled: true }, wecom: { enabled: false, webhook: "" } } : mine[key])
+  for (const file of ["../page/channels-schema.js", "../page/events-schema.js", "../page/app.js"]) {
+    const js = readFileSync(new URL(file, import.meta.url), "utf8")
+    expect(js).not.toMatch(/\bfetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|innerHTML|\beval\(/)
+  }
+})
+
+test("配置页由 schema 驱动：关闭折叠/开启展开、实时校验告警、透传未知字段与语言切换", async () => {
+  const { root, document, savedCalls, setTheme } = await mountPage({
+    port: 4123,
+    cooldownSeconds: 45,
+    channels: {
+      wecom: { enabled: false, webhook: "" },
+      legacyCustom: { enabled: true, url: "https://keep.me" },
+    },
+  })
+
+  const card = (id) => root.findAll((n) => n.getAttribute("data-channel") === id)[0]
+  const switchOf = (node) => node.findAll((n) => n.getAttribute("role") === "switch")[0]
+  const bodyOf = (node) => node.findAll((n) => n.className === "chan-body")[0]
+  const inputOf = (id) => root.findAll((n) => n.id === id)[0]
+  const hintOf = (node) => node.findAll((n) => n.className === "hint")[0]
+  const saveBtn = () => root.findAll((n) => n.tagName === "BUTTON" && n.className === "primary")[0]
+
+  // 初始：toast 开、wecom 关且字段折叠；保存按钮禁用
+  expect(switchOf(card("toast")).getAttribute("aria-checked")).toBe("true")
+  expect(switchOf(card("wecom")).getAttribute("aria-checked")).toBe("false")
+  expect(bodyOf(card("wecom")).hidden).toBe(true)
+  expect(saveBtn().disabled).toBe(true)
+
+  // 打开 wecom：立即展开密码框，提示需填地址（非红字错误），保存按钮可用
+  switchOf(card("wecom")).dispatch("click")
+  expect(bodyOf(card("wecom")).hidden).toBe(false)
+  expect(inputOf("ch-wecom-webhook").type).toBe("password")
+  expect(hintOf(card("wecom")).hidden).toBe(false)
+  expect(hintOf(card("wecom")).children[0].className).toBe("")
+  expect(saveBtn().disabled).toBe(false)
+
+  // 输入非法地址：出现红字 warn 提示
+  const inp = inputOf("ch-wecom-webhook")
+  inp.value = "https://example.com/bad"
+  inp.dispatch("input")
+  expect(hintOf(card("wecom")).hidden).toBe(false)
+  expect(hintOf(card("wecom")).children[0].className).toBe("warn")
+  expect(hintOf(card("wecom")).textContent).toContain("企业微信")
+
+  // 输入合法企微地址：告警消失
+  inp.value = "  https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ok123  "
+  inp.dispatch("input")
+  expect(hintOf(card("wecom")).hidden).toBe(true)
+
+  // 保存时整份写回，未知顶层字段与未知渠道原样保留
+  saveBtn().dispatch("click")
+  await new Promise((r) => setTimeout(r, 0))
+  expect(savedCalls).toHaveLength(1)
+  expect(savedCalls[0]).toMatchObject({
+    port: 4123,
+    cooldownSeconds: 45,
+    channels: {
+      toast: { enabled: true },
+      wecom: { enabled: true, webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ok123" },
+      legacyCustom: { enabled: true, url: "https://keep.me" },
+    },
+  })
+
+  // 关闭 wecom：字段折叠，但已填地址不清空
+  switchOf(card("wecom")).dispatch("click")
+  expect(bodyOf(card("wecom")).hidden).toBe(true)
+  switchOf(card("wecom")).dispatch("click")
+  expect(bodyOf(card("wecom")).hidden).toBe(false)
+  expect(inputOf("ch-wecom-webhook").value).toBe("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ok123")
+
+  // 切换界面语言到英文：渠道标题按 schema 切英文；总开关即时保存且不夹带未保存改动
+  setTheme({ lang: "en-US" })
+  expect(document.documentElement.lang).toBe("en")
+  expect(card("wecom").textContent).toContain("WeCom group robot")
+  const masterSwitch = root.findAll((n) => n.tagName === "HEADER")[0].findAll((n) => n.getAttribute("role") === "switch")[0]
+  masterSwitch.dispatch("click")
+  await new Promise((r) => setTimeout(r, 0))
+  expect(savedCalls).toHaveLength(2)
+  expect(savedCalls[1].enabled).toBe(false)
 })
 
 test("插件图标是随包发布的 Material Icons 铃铛：页签和插件列表用同一份，不联网", () => {

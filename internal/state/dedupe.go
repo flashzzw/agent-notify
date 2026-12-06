@@ -34,24 +34,6 @@ func (s *Store) lockPath() string {
 	return s.path + ".lock"
 }
 
-// ShouldSend 只读判断窗口内是否已发送过。load 失败时 fail-open(返回可发送)。
-func (s *Store) ShouldSend(key string, window time.Duration, now time.Time) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	st, err := s.load()
-	if err != nil {
-		return true, err
-	}
-
-	last, ok := st.LastSent[key]
-	if ok && now.Sub(last) < window {
-		return false, nil
-	}
-
-	return true, nil
-}
-
 // ReserveSend 在锁内完成「检查 + 预留」:窗口内已发送(或已被其它进程预留)
 // 返回 false;否则立即把 key 写入文件作为预留,使并发进程的同一检查失败。
 // 发送失败时调用方应 ClearReservation 回滚,成功后 MarkSent 刷新时间戳。

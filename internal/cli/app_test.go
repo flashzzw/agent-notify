@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/flashzzw/agent-notify/internal/config"
+	"github.com/flashzzw/agent-notify/internal/state"
 	"github.com/flashzzw/agent-notify/internal/testutil"
 )
 
@@ -267,5 +268,22 @@ func TestDoctorReportsUnreachableMagpiePlugin(t *testing.T) {
 	}
 	if _, err := runCLI(t, path, "", "test", "magpie"); err == nil {
 		t.Fatal("test magpie should fail without an endpoint")
+	}
+}
+
+func TestFreezeUsesRemoteChannelsFromCatalog(t *testing.T) {
+	testutil.IsolateHome(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if out, err := runCLI(t, path, "", "freeze", "--for", "5m"); err != nil {
+		t.Fatalf("freeze: %v %s", err, out)
+	}
+	st := state.NewFreezeStore(filepath.Join(dir, "freeze.json")).Load()
+	want := config.RemoteChannelIDs()
+	if len(st.Channels) != len(want) || st.Channels[0] != want[0] {
+		t.Fatalf("frozen channels = %v, want %v", st.Channels, want)
+	}
+	if out, err := runCLI(t, path, "", "unfreeze"); err != nil {
+		t.Fatalf("unfreeze: %v %s", err, out)
 	}
 }

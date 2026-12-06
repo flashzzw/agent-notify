@@ -3,8 +3,10 @@ package agenthooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,5 +124,49 @@ func TestDispatchKeepsDefaultsWithoutTemplatesAndDropsSessionStart(t *testing.T)
 	}
 	if !strings.Contains(rec.bodies[0], notify.DefaultBody("run_completed")) {
 		t.Fatalf("default body missing in wecom content:\n%s", rec.bodies[0])
+	}
+}
+
+func TestDispatchStandaloneIsolatesUnavailableChannel(t *testing.T) {
+	testutil.IsolateHome(t)
+	rec := newWecomRecorder(t)
+	dir := t.TempDir()
+
+	origSystem := newSystemSender
+	newSystemSender = func() (notify.Sender, error) { return nil, errors.New("desktop unavailable") }
+	t.Cleanup(func() { newSystemSender = origSystem })
+
+	cfg := config.Default()
+	a, n, _ := cfg.Target("claude")
+	a.Enabled = true
+	a.InstalledPaths = []string{filepath.Join(dir, "settings.json")}
+	n.Events = []string{"run_completed"}
+	n.Channels.System.Enabled = true
+	n.Channels.WechatWork.Enabled = true
+	n.Channels.WechatWork.WebhookURL = rec.server.URL
+
+	statePath := filepath.Join(dir, "state.json")
+	logPath := filepath.Join(dir, "agent-notify.log")
+	msg := notify.Message{
+		Agent:     "claude",
+		Event:     "run_completed",
+		SessionID: "sess-iso",
+		Workspace: "/project",
+		Title:     notify.FormatTitle("claude", "run_completed"),
+		Body:      notify.DefaultBody("run_completed"),
+	}
+	if err := Dispatch(context.Background(), cfg, statePath, logPath, msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.bodies) != 1 {
+		t.Fatalf("wechat-work received %d messages, want 1 despite unavailable system channel", len(rec.bodies))
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected unavailable channel to be logged: %v", err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "channel unavailable") || !strings.Contains(logText, "desktop unavailable") {
+		t.Fatalf("log = %q, want channel unavailable entry", logText)
 	}
 }

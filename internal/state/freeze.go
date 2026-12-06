@@ -14,23 +14,6 @@ import (
 
 const freezeFileName = "freeze.json"
 
-// RemoteFreezeChannels 是可冻结的远程推送渠道名（有序列表）。
-// 不含 system：人在电脑旁仍希望看到桌面通知。
-// 名称必须与 notify.Sender.Name() 对齐。
-// 实际默认勾选/写入的渠道由调用方按「当前已配置」解析，不再默认全选本列表。
-var RemoteFreezeChannels = []string{
-	"feishu",
-	"wechat",
-	"wechat-work",
-	"dingtalk",
-	"bark",
-	"ntfy",
-	"slack",
-}
-
-// DefaultFreezeChannels 保留别名，兼容旧引用；语义见 RemoteFreezeChannels。
-var DefaultFreezeChannels = RemoteFreezeChannels
-
 // FreezeState 是落盘的冻结快照。until 为零值或已过期表示未冻结。
 type FreezeState struct {
 	Until    time.Time `json:"until"`

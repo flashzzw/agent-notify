@@ -4,20 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/flashzzw/agent-notify/internal/app"
-	"github.com/flashzzw/agent-notify/internal/claudehooks"
-	"github.com/flashzzw/agent-notify/internal/codexhooks"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/flashzzw/agent-notify/internal/agenthooks"
+	"github.com/flashzzw/agent-notify/internal/agents"
+	"github.com/flashzzw/agent-notify/internal/app"
 	"github.com/flashzzw/agent-notify/internal/config"
 	"github.com/flashzzw/agent-notify/internal/magpieforward"
 	"github.com/flashzzw/agent-notify/internal/notify"
-	"github.com/flashzzw/agent-notify/internal/senpihooks"
 	"github.com/flashzzw/agent-notify/internal/state"
 	"github.com/spf13/cobra"
 )
@@ -105,7 +103,7 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 		fmt.Fprintln(s.Stdout, "接入已卸载，通知配置已保留。")
 		return nil
 	}}
-	uninstall.Flags().StringVar(&uninstallAgent, "agent", "all", "claude、codex、omo 或 all")
+	uninstall.Flags().StringVar(&uninstallAgent, "agent", "all", config.AgentListText("、")+" 或 all")
 	root.AddCommand(uninstall)
 	for _, enable := range []bool{true, false} {
 		verb := "disable"
@@ -134,11 +132,11 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 			a.Enabled = enable
 			return config.Save(p, cfg)
 		}}
-		cmd.Flags().StringVar(&agent, "agent", "claude", "claude、codex、omo")
+		cmd.Flags().StringVar(&agent, "agent", "claude", config.AgentListText("、"))
 		root.AddCommand(cmd)
 	}
 	root.AddCommand(newSendCmd(s, absolutePath), newTestCmd(s, absolutePath))
-	freeze := &cobra.Command{Use: "freeze", Short: "临时暂停企业微信通知", Args: cobra.NoArgs}
+	freeze := &cobra.Command{Use: "freeze", Short: "临时暂停远程通知渠道", Args: cobra.NoArgs}
 	duration := 30 * time.Minute
 	freeze.Flags().DurationVar(&duration, "for", duration, "暂停时长，例如 30m、2h")
 	freeze.RunE = func(cmd *cobra.Command, args []string) error {
@@ -149,20 +147,18 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return state.NewFreezeStore(filepath.Join(filepath.Dir(p), "freeze.json")).Set(time.Now().Add(duration), []string{"wechat-work"}, time.Now())
+		return state.NewFreezeStore(filepath.Join(filepath.Dir(p), "freeze.json")).Set(time.Now().Add(duration), config.RemoteChannelIDs(), time.Now())
 	}
-	root.AddCommand(freeze, &cobra.Command{Use: "unfreeze", Short: "恢复企业微信通知", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+	root.AddCommand(freeze, &cobra.Command{Use: "unfreeze", Short: "恢复远程通知渠道", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		p, err := absolutePath()
 		if err != nil {
 			return err
 		}
 		return state.NewFreezeStore(filepath.Join(filepath.Dir(p), "freeze.json")).Clear()
 	}})
-	for _, id := range config.Agents {
-		hook := &cobra.Command{Use: "handle-" + id + "-hook", Hidden: true, Args: cobra.NoArgs}
-		if id == "omo" {
-			hook.Aliases = []string{"handle-opencode-hook"}
-		}
+	for _, ag := range agents.All() {
+		ag := ag
+		hook := &cobra.Command{Use: "handle-" + ag.ID() + "-hook", Hidden: true, Args: cobra.NoArgs, Aliases: ag.Spec.HookAliases}
 		hook.RunE = func(cmd *cobra.Command, args []string) error {
 			p, err := absolutePath()
 			if err != nil {
@@ -175,15 +171,7 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 				return nil
 			}
 			statePath := filepath.Join(filepath.Dir(p), "state.json")
-			switch id {
-			case "claude":
-				err = claudehooks.Handle(cmd.Context(), cfg, statePath, logPath, s.Stdin)
-			case "codex":
-				err = codexhooks.Handle(cmd.Context(), cfg, statePath, logPath, s.Stdin)
-			case "omo":
-				err = senpihooks.Handle(cmd.Context(), cfg, statePath, logPath, s.Stdin)
-			}
-			if err != nil {
+			if err := agenthooks.Handle(cmd.Context(), cfg, statePath, logPath, s.Stdin, ag.ParseHook); err != nil {
 				_ = state.AppendLog(logPath, "hook error: "+err.Error())
 			}
 			// Notification failures must not fail the Agent's tool or approval.
@@ -201,11 +189,11 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 	var channels, events []string
 	var magpie bool
 	cmd := &cobra.Command{Use: "install", Short: "使用命令参数配置并安装接入", Args: cobra.NoArgs}
-	cmd.Flags().StringVar(&agent, "agent", "claude", "claude、codex、omo")
+	cmd.Flags().StringVar(&agent, "agent", "claude", config.AgentListText("、"))
 	cmd.Flags().StringVar(&scope, "scope", "user", "user 或 project")
 	cmd.Flags().StringVar(&settings, "settings", "", "自定义 Agent 配置文件路径")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "持久保存的 agent-notify 程序路径")
-	cmd.Flags().StringSliceVar(&channels, "channels", nil, "system,wechat-work（留空沿用原配置）")
+	cmd.Flags().StringSliceVar(&channels, "channels", nil, config.ChannelListText(",")+"（留空沿用原配置）")
 	cmd.Flags().StringSliceVar(&events, "events", nil, "逗号分隔的通知事件（留空沿用原配置）")
 	cmd.Flags().BoolVar(&magpie, "magpie", false, "把事件转发给 magpie 插件发送（--magpie=false 关闭；省略时沿用原配置）")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -223,22 +211,11 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 		}
 		selected := n.Channels
 		if cmd.Flags().Changed("channels") {
-			selected.System.Enabled = false
-			selected.WechatWork.Enabled = false
-			for _, ch := range channels {
-				switch ch {
-				case "system":
-					selected.System.Enabled = true
-				case "wechat-work":
-					selected.WechatWork.Enabled = true
-				default:
-					return fmt.Errorf("unsupported channel %q", ch)
-				}
+			if err := config.ApplyChannelSelection(&selected, channels); err != nil {
+				return err
 			}
 		}
-		if webhook := os.Getenv("AGENT_NOTIFY_WECOM_WEBHOOK"); webhook != "" {
-			selected.WechatWork.WebhookURL = strings.TrimSpace(webhook)
-		}
+		config.ApplyChannelEnv(&selected, os.Getenv)
 		if !cmd.Flags().Changed("events") {
 			events = n.Events
 		}
@@ -250,8 +227,8 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 			setup.Magpie = &magpie
 		}
 		// 转发模式下渠道由插件管理，本机不必选渠道。
-		if !forwarding && !selected.System.Enabled && !selected.WechatWork.Enabled && !cmd.Flags().Changed("channels") {
-			return fmt.Errorf("请选择 --channels system、wechat-work，使用 --magpie，或运行 init")
+		if !forwarding && !config.HasEnabledChannel(selected) && !cmd.Flags().Changed("channels") {
+			return fmt.Errorf("请选择 --channels %s，使用 --magpie，或运行 init", config.ChannelListText("、"))
 		}
 		if forwarding && cfg.Magpie.EndpointFile == "" {
 			setup.MagpieEndpointFile = windowsEndpointFile(cmd.Context(), s)
@@ -288,43 +265,27 @@ func windowsEndpointFile(ctx context.Context, s Streams) string {
 }
 func printSetupDone(s Streams, agent, path string) {
 	fmt.Fprintf(s.Stdout, "%s 接入已配置: %s\n", config.AgentName(agent), path)
-	if config.NormalizeAgent(agent) == "codex" {
-		fmt.Fprintln(s.Stdout, "请重启 Codex，并运行 /hooks 审核并信任新增/变更的 hook。")
-	}
-	if config.NormalizeAgent(agent) == "omo" {
-		fmt.Fprintln(s.Stdout, "请在 OMO 中运行 /reload 或重启 OMO，加载 Senpi 通知扩展。")
+	if spec, ok := config.LookupAgent(agent); ok && spec.PostInstallHint != "" {
+		fmt.Fprintln(s.Stdout, spec.PostInstallHint)
 	}
 	fmt.Fprintln(s.Stdout, "请将独立包保存在固定位置；移动后重新运行 init 更新接入路径。")
-}
-func channelSender(cfg config.Config, agent, channel string) (notify.Sender, error) {
-	_, n, err := cfg.Target(agent)
-	if err != nil {
-		return nil, err
-	}
-	switch channel {
-	case "system":
-		return notify.NewSystemSender(notify.DefaultRunner), nil
-	case "wechat-work":
-		if err := config.ValidateWebhook(n.Channels.WechatWork.WebhookURL); err != nil {
-			return nil, err
-		}
-		return notify.NewWechatWorkSender(n.Channels.WechatWork.WebhookURL), nil
-	default:
-		return nil, fmt.Errorf("unsupported channel %q (system, wechat-work)", channel)
-	}
 }
 func deliver(ctx context.Context, s Streams, path, agent, channel, title, body string) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
-	sender, err := channelSender(cfg, agent, channel)
+	_, n, err := cfg.Target(agent)
+	if err != nil {
+		return err
+	}
+	sender, err := notify.BuildSender(n.Channels, channel)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Behavior.SendTimeoutSeconds)*time.Second)
 	defer cancel()
-	if err := sender.Send(ctx, notify.Message{Agent: config.NormalizeAgent(agent), Event: "run_completed", Title: title, Body: body}); err != nil {
+	if err := sender.Send(ctx, notify.Message{Agent: config.NormalizeAgent(agent), Event: "run_completed", Title: title, Body: body, CustomTitle: true}); err != nil {
 		return err
 	}
 	fmt.Fprintln(s.Stdout, "通知已提交，请在目标渠道确认收到。")
@@ -348,15 +309,15 @@ func newSendCmd(s Streams, path pathFunc) *cobra.Command {
 		}
 		return deliver(cmd.Context(), s, p, agent, channel, title, message)
 	}}
-	cmd.Flags().StringVar(&agent, "agent", "claude", "claude、codex、omo")
-	cmd.Flags().StringVar(&channel, "channel", "system", "system 或 wechat-work")
+	cmd.Flags().StringVar(&agent, "agent", "claude", config.AgentListText("、"))
+	cmd.Flags().StringVar(&channel, "channel", "system", config.ChannelListText(" 或 "))
 	cmd.Flags().StringVar(&title, "title", "Agent Notify", "通知标题")
 	cmd.Flags().StringVar(&message, "message", "", "消息正文")
 	return cmd
 }
 func newTestCmd(s Streams, path pathFunc) *cobra.Command {
 	var agent string
-	cmd := &cobra.Command{Use: "test <system|wechat-work|magpie>", Short: "发送一条测试通知", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: fmt.Sprintf("test <%s|magpie>", config.ChannelListText("|")), Short: "发送一条测试通知", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		p, err := path()
 		if err != nil {
 			return err
@@ -378,10 +339,10 @@ func forwardTest(ctx context.Context, s Streams, path, agent string) error {
 		return err
 	}
 	if config.NormalizeAgent(agent) == "" {
-		return fmt.Errorf("unsupported agent %q (claude, codex, omo)", agent)
+		return fmt.Errorf("unsupported agent %q (%s)", agent, config.AgentListText(", "))
 	}
 	wd, _ := os.Getwd()
-	event := magpieforward.EventFromMessage(notify.Message{Agent: agent, Event: "test", Workspace: wd, Detail: "这是一条经 magpie 插件转发的测试通知。"})
+	event := magpieforward.EventFromDomain(notify.Event{Agent: agent, Event: "test", Workspace: wd, Detail: "这是一条经 magpie 插件转发的测试通知。"})
 	if err := magpieforward.Send(ctx, cfg.Magpie, event); err != nil {
 		return err
 	}
@@ -394,10 +355,10 @@ func newDoctorCmd(s Streams, path pathFunc) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return doctor(s, p)
+		return doctor(cmd.Context(), s, p)
 	}}
 }
-func doctor(s Streams, path string) error {
+func doctor(ctx context.Context, s Streams, path string) error {
 	fmt.Fprintf(s.Stdout, "Agent Notify %s\n配置: %s\n", Version, path)
 	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("未找到配置，请运行 init")
@@ -406,53 +367,65 @@ func doctor(s Streams, path string) error {
 	if err != nil {
 		return err
 	}
+	diag := notify.DiagnoseDesktop(ctx)
 	var problems []string
-	for _, id := range config.Agents {
+	var notes []string
+	for _, ag := range agents.All() {
+		id := ag.ID()
 		a, n, _ := cfg.Target(id)
 		status := "未启用"
 		if a.Enabled {
 			status = "接入已写入（需在 Agent 内确认加载）"
-			integration, _ := app.Integration(id)
 			paths := a.InstalledPaths
 			if len(paths) == 0 {
-				p, err := integration.SettingsPath(a.InstallScope)
+				p, err := ag.SettingsPath(a.InstallScope)
 				if err == nil {
 					paths = []string{p}
 				}
 			}
 			if len(paths) == 0 {
-				problems = append(problems, config.AgentName(id)+": 缺少接入路径")
+				problems = append(problems, ag.Name()+": 缺少接入路径")
 			}
 			for _, p := range paths {
-				ok, err := integration.IsHookInstalled(p)
+				ok, err := ag.IsHookInstalled(p)
 				if err != nil || !ok {
-					problems = append(problems, fmt.Sprintf("%s: 接入缺失或不可读: %s", config.AgentName(id), p))
+					problems = append(problems, fmt.Sprintf("%s: 接入缺失或不可读: %s", ag.Name(), p))
 					status = "接入异常"
 				}
 			}
 			if a.BinaryPath != "" {
 				if st, err := os.Stat(a.BinaryPath); err != nil || st.IsDir() {
-					problems = append(problems, config.AgentName(id)+": 程序路径失效，请重新安装接入")
+					problems = append(problems, ag.Name()+": 程序路径失效，请重新安装接入")
 					status = "程序路径失效"
 				}
 			}
-			if n.Channels.System.Enabled {
-				if err := notify.SystemStatus(); err != nil {
-					problems = append(problems, config.AgentName(id)+": "+err.Error())
-				}
+			if n.Channels.System.Enabled && !diag.Available {
+				problems = append(problems, ag.Name()+": "+diag.Err.Error())
 			}
 		}
-		fmt.Fprintf(s.Stdout, "%s: %s | Windows=%t 企业微信=%t | 事件=%s\n", config.AgentName(id), status, n.Channels.System.Enabled, n.Channels.WechatWork.Enabled, strings.Join(n.Events, ","))
+		if ag.Spec.DoctorNote != "" {
+			notes = append(notes, ag.Spec.DoctorNote)
+		}
+		var chStatus []string
+		for _, spec := range config.ChannelCatalog() {
+			chStatus = append(chStatus, fmt.Sprintf("%s=%t", spec.ShortLabel, spec.IsEnabled(n.Channels)))
+		}
+		fmt.Fprintf(s.Stdout, "%s: %s | %s | 事件=%s\n", ag.Name(), status, strings.Join(chStatus, " "), strings.Join(n.Events, ","))
 	}
-	if err := notify.SystemStatus(); err != nil {
-		fmt.Fprintln(s.Stdout, "Windows 通知:", err)
+	if !diag.Available {
+		fmt.Fprintln(s.Stdout, "Windows 通知:", diag.Err)
 	} else {
-		fmt.Fprintln(s.Stdout, "Windows 通知: PowerShell 可用；请用 test system 验证桌面显示。")
+		fmt.Fprintf(s.Stdout, "Windows 通知: PowerShell 可用（%s）；请用 test system 验证桌面显示。\n", diag.Platform)
+		for _, w := range diag.Warnings {
+			fmt.Fprintln(s.Stdout, "Windows 通知提示:", w)
+		}
 	}
 	if problem := magpieStatus(s, cfg.Magpie); problem != "" {
 		problems = append(problems, problem)
 	}
-	fmt.Fprintln(s.Stdout, "Codex 接入变更后需 /hooks 信任；OMO 使用 Senpi Extension 接口。")
+	if len(notes) > 0 {
+		fmt.Fprintln(s.Stdout, strings.Join(notes, "；")+"。")
+	}
 	fmt.Fprintln(s.Stdout, "日志:", filepath.Join(filepath.Dir(path), "agent-notify.log"))
 	if len(problems) > 0 {
 		return fmt.Errorf("诊断发现问题:\n%s", strings.Join(problems, "\n"))
@@ -481,14 +454,3 @@ func magpieStatus(s Streams, cfg config.MagpieConfig) string {
 	fmt.Fprintf(s.Stdout, "magpie 转发: 已开启 | 端点文件=%s | 端口 %d 可连接；请用 test magpie 验证发送。\n", endpoint.File, endpoint.Port)
 	return ""
 }
-func selectedChannels(c config.ChannelsConfig) []string {
-	var result []string
-	if c.System.Enabled {
-		result = append(result, "system")
-	}
-	if c.WechatWork.Enabled {
-		result = append(result, "wechat-work")
-	}
-	return result
-}
-func has(items []string, item string) bool { return slices.Contains(items, item) }

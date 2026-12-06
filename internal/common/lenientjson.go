@@ -18,20 +18,3 @@ func LenientObject(raw json.RawMessage) map[string]any {
 	}
 	return m
 }
-
-// LenientBool 宽容解析布尔字段:接受 true/false 及字符串 "true"/"false";
-// 其它形态(数字、缺失、解析失败)返回 false。
-func LenientBool(raw json.RawMessage) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var b bool
-	if err := json.Unmarshal(raw, &b); err == nil {
-		return b
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s == "true"
-	}
-	return false
-}

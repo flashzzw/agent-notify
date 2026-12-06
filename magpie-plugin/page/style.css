@@ -56,6 +56,6 @@ button.quiet { border-color: transparent; background: transparent; color: var(--
 @media (prefers-reduced-motion: reduce) { .pop { animation: none; } .switch::after { transition: none; } }
 .hint { color: var(--muted); font-size: 12px; padding: 0 12px 10px; }
 .row .sub { display: block; color: var(--muted); font-size: 12px; }
-.hint[hidden] { display: none; }
+.hint[hidden], .chan-body[hidden] { display: none; }
 .pick { display: flex; gap: 4px; flex: none; }
 .pick button[aria-pressed=true] { background: var(--soft); border-color: var(--accent); color: var(--accent); }

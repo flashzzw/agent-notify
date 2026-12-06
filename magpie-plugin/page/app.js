@@ -1,37 +1,26 @@
 // Agent Notify 的配置页：直接编辑插件选项，不用碰任何文件。页面在沙箱框架里，
 // 没有网络，只通过 _magpie/bridge.js 读写本插件自己的选项；通知不从页面发出。
+// 渠道与事件列表、默认值、表单字段与校验规则全部来自共享 schema（channels-schema.js / events-schema.js）。
 // 保存时整份写回：页面上没有对应控件的字段（比如 port、cooldownSeconds）原样保留。
 // 样式沿用 @magpie-community/gateway-notify 的 page/style.css（MIT）。
 (function () {
   "use strict"
   var root = document.getElementById("root")
+  var schema = window.AgentNotifyChannels
+  var eventSchema = window.AgentNotifyEvents
 
-  // 与 options.mjs 的默认值保持一致
+  // 渠道与事件默认值由共享 schema 生成，其余字段与 options.mjs 保持一致
   var DEFAULTS = {
     enabled: true, lang: "zh",
-    channels: { toast: { enabled: true }, wecom: { enabled: false, webhook: "" } },
-    events: ["permission_required", "input_required", "run_completed", "run_failed"],
+    channels: schema.defaultChannels(),
+    events: eventSchema.DEFAULT_EVENTS.slice(),
     agents: [], minSeconds: 0, includeText: true, maxTextLength: 200, accounts: true
   }
-  // [事件, 中文, English, 只有 hook 上报才有]
-  var EVENTS = [
-    ["run_completed", "回合完成", "Turn done", false],
-    ["run_failed", "回合失败", "Turn failed", false],
-    ["permission_required", "等待授权", "Needs approval", true],
-    ["input_required", "等待输入", "Needs input", true],
-    ["run_interrupted", "运行中断", "Interrupted", true],
-    ["subagent_completed", "子代理完成", "Subagent done", true],
-    ["tool_failed", "工具失败", "Tool failed", true]
-  ]
+  var EVENTS = eventSchema.EVENT_PAGE_ITEMS
   var TEXT = {
     "标题": "Agent Notify",
     "开启通知": "Notifications on",
     "渠道": "Channels",
-    "Windows 系统通知": "Windows notification",
-    "企业微信群机器人": "WeCom group robot",
-    "Webhook 地址": "Webhook URL",
-    "纯文本消息，不使用 markdown": "Plain text messages, never markdown",
-    "地址不是企业微信群机器人的 Webhook，不会发送": "Not a WeCom group robot webhook; nothing is sent",
     "通知哪些事件": "What to notify",
     "需要在 Agent 里安装 hook 上报": "needs the agent's hook installed",
     "事件说明": "The gateway sees only turns that finish or fail. The others are reported by the agent's own hooks: run agent-notify install --agent <claude|codex|omo> --magpie on each side (WSL and Windows).",
@@ -48,6 +37,7 @@
   var HINT_ZH = "网关只能看到回合完成和失败。其余事件由 Agent 自己的 hook 上报：在 WSL 和 Windows 两侧分别运行 agent-notify install --agent <claude|codex|omo> --magpie。"
   var ui = "zh"
   function t(s) { return ui === "zh" ? (s === "事件说明" ? HINT_ZH : s === "标题" ? "Agent 通知" : s) : (TEXT[s] || s) }
+  function pick(dict, fallback) { return dict ? (dict[ui] || dict.zh || dict.en || fallback || "") : (fallback || "") }
 
   var saved = null // 插件当前保存的选项
   var draft = null // 页面上正在编辑的
@@ -64,23 +54,10 @@
   function same(a, b) { return JSON.stringify(a) === JSON.stringify(b) }
   function fill(o) {
     var r = Object.assign({}, DEFAULTS, obj(o))
-    var ch = obj(r.channels)
-    r.channels = Object.assign({}, ch, {
-      toast: Object.assign({}, DEFAULTS.channels.toast, obj(ch.toast)),
-      wecom: Object.assign({}, DEFAULTS.channels.wecom, obj(ch.wecom))
-    })
+    r.channels = schema.normalizeChannels(r.channels)
     r.events = Array.isArray(r.events) ? r.events.map(String) : DEFAULTS.events.slice()
     r.agents = Array.isArray(r.agents) ? r.agents.map(String) : typeof r.agents === "string" && r.agents ? r.agents.split(",").map(function (s) { return s.trim() }).filter(Boolean) : []
     return r
-  }
-  // 与 options.mjs 的 wecomWebhookOK 相同的判断
-  function webhookOK(value) {
-    try {
-      var u = new URL(String(value || ""))
-      if (u.username || u.password || u.hash) return false
-      if (u.protocol === "https:" && u.hostname === "qyapi.weixin.qq.com" && u.pathname === "/cgi-bin/webhook/send" && u.searchParams.get("key")) return true
-      return u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].indexOf(u.hostname) >= 0
-    } catch (e) { return false }
   }
   function change() { note = ["", false]; renderBar() }
 
@@ -113,6 +90,92 @@
     i.addEventListener("input", function () { draft[key] = Math.max(0, Math.min(max, Number(i.value) || 0)); change() })
     row.append(l, i)
     return row
+  }
+
+  // 按共享 schema 渲染单个渠道卡片：关闭时折叠隐藏字段（保留已保存值），开启后展开字段与即时校验提示。
+  function channelCard(def) {
+    var cfg = draft.channels[def.id]
+    var box = el("div", "box chan")
+    box.setAttribute("data-channel", def.id)
+    var body = null
+    var hintRow = null
+    var hintSpan = null
+
+    function check() {
+      if (!hintRow || !hintSpan) return
+      if (!cfg.enabled) {
+        hintSpan.textContent = ""
+        hintSpan.className = ""
+        hintRow.hidden = true
+        return
+      }
+      var res = schema.validateChannel(def, cfg, ui)
+      if (res.ok) {
+        hintSpan.textContent = ""
+        hintSpan.className = ""
+        hintRow.hidden = true
+      } else {
+        hintSpan.textContent = res.message
+        hintSpan.className = res.reason === "invalid" ? "warn" : ""
+        hintRow.hidden = false
+      }
+    }
+
+    var title = pick(def.label, def.id)
+    var desc = pick(def.description, "")
+    box.appendChild(switchRow(title, cfg.enabled === true, function (v) {
+      cfg.enabled = v
+      if (body) body.hidden = !v
+      check()
+      change()
+    }, desc))
+
+    if (def.fields && def.fields.length) {
+      body = el("div", "chan-body")
+      body.hidden = cfg.enabled !== true
+      var fields = el("div", "fields")
+      def.fields.forEach(function (f) {
+        var lab = el("label", "", pick(f.label, f.key))
+        var inp = el("input")
+        inp.id = "ch-" + def.id + "-" + f.key
+        lab.htmlFor = inp.id
+        inp.type = f.secret ? "password" : f.type === "number" ? "number" : "text"
+        if (f.type === "number") {
+          if (typeof f.min === "number") inp.min = String(f.min)
+          if (typeof f.max === "number") inp.max = String(f.max)
+        } else {
+          inp.autocomplete = "off"
+          inp.spellcheck = false
+          if (f.placeholder) inp.placeholder = f.placeholder
+        }
+        inp.value = cfg[f.key] != null ? String(cfg[f.key]) : ""
+        inp.addEventListener("input", function () {
+          if (f.type === "number") {
+            var n = Number(inp.value)
+            if (Number.isFinite(n)) {
+              if (typeof f.min === "number" && n < f.min) n = f.min
+              if (typeof f.max === "number" && n > f.max) n = f.max
+              cfg[f.key] = f.integer ? Math.trunc(n) : n
+            } else {
+              cfg[f.key] = f.default
+            }
+          } else {
+            cfg[f.key] = inp.value.trim()
+          }
+          check()
+          change()
+        })
+        fields.append(lab, inp)
+      })
+      body.appendChild(fields)
+      hintRow = el("div", "hint")
+      hintSpan = el("span", "")
+      hintRow.appendChild(hintSpan)
+      body.appendChild(hintRow)
+      box.appendChild(body)
+      check()
+    }
+    return box
   }
 
   var bar = el("div", "bar")
@@ -151,40 +214,19 @@
 
     var ch = el("section")
     ch.appendChild(el("div", "head")).appendChild(el("h2", "", t("渠道")))
-    var toastBox = el("div", "box chan")
-    toastBox.appendChild(switchRow(t("Windows 系统通知"), draft.channels.toast.enabled !== false, function (v) { draft.channels.toast.enabled = v; change() }))
-    ch.appendChild(toastBox)
-    var wecom = draft.channels.wecom
-    var wecomBox = el("div", "box chan")
-    var warn = el("span", "warn")
-    wecomBox.appendChild(switchRow(t("企业微信群机器人"), wecom.enabled === true, function (v) { wecom.enabled = v; check(); change() }, t("纯文本消息，不使用 markdown")))
-    var fields = el("div", "fields")
-    var lab = el("label", "", t("Webhook 地址"))
-    var inp = el("input")
-    inp.id = "wecom-webhook"; lab.htmlFor = inp.id
-    inp.type = "password"; inp.autocomplete = "off"; inp.spellcheck = false
-    inp.placeholder = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"
-    inp.value = wecom.webhook || ""
-    inp.addEventListener("input", function () { wecom.webhook = inp.value.trim(); check(); change() })
-    fields.append(lab, inp)
-    wecomBox.appendChild(fields)
-    var warnRow = el("div", "hint"); warnRow.appendChild(warn); wecomBox.appendChild(warnRow)
-    function check() {
-      warn.textContent = wecom.enabled && wecom.webhook && !webhookOK(wecom.webhook) ? t("地址不是企业微信群机器人的 Webhook，不会发送") : ""
-      warnRow.hidden = !warn.textContent
-    }
-    check()
-    ch.appendChild(wecomBox)
+    schema.CHANNEL_SCHEMAS.forEach(function (def) {
+      ch.appendChild(channelCard(def))
+    })
     root.appendChild(ch)
 
     var ev = el("section")
     ev.appendChild(el("div", "head")).appendChild(el("h2", "", t("通知哪些事件")))
     var evBox = el("div", "box")
     EVENTS.forEach(function (e) {
-      evBox.appendChild(switchRow(ui === "zh" ? e[1] : e[2], draft.events.indexOf(e[0]) >= 0, function (v) {
-        draft.events = EVENTS.map(function (x) { return x[0] }).filter(function (k) { return k === e[0] ? v : draft.events.indexOf(k) >= 0 })
+      evBox.appendChild(switchRow(pick(e.pageLabel, e.id), draft.events.indexOf(e.id) >= 0, function (v) {
+        draft.events = EVENTS.map(function (x) { return x.id }).filter(function (k) { return k === e.id ? v : draft.events.indexOf(k) >= 0 })
         change()
-      }, e[3] ? t("需要在 Agent 里安装 hook 上报") : ""))
+      }, e.hookOnly ? t("需要在 Agent 里安装 hook 上报") : ""))
     })
     ev.appendChild(evBox)
     ev.appendChild(el("p", "hint", t("事件说明")))
@@ -207,17 +249,17 @@
     box.appendChild(ag)
     var lr = el("div", "row")
     lr.appendChild(el("span", "name", t("通知语言")))
-    var pick = el("div", "pick")
-    pick.setAttribute("role", "group")
-    pick.setAttribute("aria-label", t("通知语言"))
+    var pickEl = el("div", "pick")
+    pickEl.setAttribute("role", "group")
+    pickEl.setAttribute("aria-label", t("通知语言"))
     ;[["zh", "中文"], ["en", "English"]].forEach(function (l) {
       var b = el("button", "", l[1])
       b.type = "button"
       b.setAttribute("aria-pressed", draft.lang === l[0] ? "true" : "false")
       b.addEventListener("click", function () { draft.lang = l[0]; change(); render() })
-      pick.appendChild(b)
+      pickEl.appendChild(b)
     })
-    lr.appendChild(pick)
+    lr.appendChild(pickEl)
     box.appendChild(lr)
     w.appendChild(box)
     root.appendChild(w)

@@ -11,14 +11,60 @@ import (
 )
 
 func agentOptions() []PromptOption {
-	return []PromptOption{{Label: "Claude Code", Value: "claude"}, {Label: "Codex", Value: "codex"}, {Label: "Oh My OpenCode (OMO)", Value: "omo"}}
+	catalog := config.AgentCatalog()
+	opts := make([]PromptOption, len(catalog))
+	for i, spec := range catalog {
+		label := spec.MenuLabel
+		if label == "" {
+			label = spec.DisplayName
+		}
+		opts[i] = PromptOption{Label: label, Value: spec.ID}
+	}
+	return opts
 }
+
+func agentBannerLine() string {
+	catalog := config.AgentCatalog()
+	names := make([]string, len(catalog))
+	for i, spec := range catalog {
+		names[i] = spec.DisplayName
+	}
+	return strings.Join(names, " · ")
+}
+
+func channelMenuOptions() []PromptOption {
+	catalog := config.ChannelCatalog()
+	opts := make([]PromptOption, len(catalog))
+	for i, spec := range catalog {
+		label := spec.MenuLabel
+		if label == "" {
+			label = spec.Label
+		}
+		opts[i] = PromptOption{Label: label, Value: spec.ID}
+	}
+	return opts
+}
+
+func testChannelOptions() []PromptOption {
+	catalog := config.ChannelCatalog()
+	opts := make([]PromptOption, 0, len(catalog)+1)
+	for _, spec := range catalog {
+		label := spec.Label
+		if label == "" {
+			label = spec.ID
+		}
+		opts = append(opts, PromptOption{Label: label, Value: spec.ID})
+	}
+	opts = append(opts, PromptOption{Label: "magpie 插件转发", Value: "magpie"})
+	return opts
+}
+
 func runMenu(ctx context.Context, s Streams, path string) error {
 	p, err := newPrompter(s)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(s.Stdout, "\nAgent Notify %s\nClaude Code · Codex · OMO\n企业微信 · Windows / WSL 通知\n\n", Version)
+	fmt.Fprintf(s.Stdout, "\nAgent Notify %s\n%s\n企业微信 · Windows / WSL 通知\n\n", Version, agentBannerLine())
 	for {
 		choice, err := p.Select("请选择操作", []PromptOption{
 			{Label: "配置 Agent 和通知", Value: "setup"},
@@ -49,12 +95,12 @@ func runMenu(ctx context.Context, s Streams, path string) error {
 				}
 			}
 		case "doctor":
-			err = doctor(s, path)
+			err = doctor(ctx, s, path)
 		case "test":
 			var id, ch string
 			id, err = p.Select("使用哪个 Agent 的配置", agentOptions(), "claude")
 			if err == nil {
-				ch, err = p.Select("测试哪个渠道", []PromptOption{{Label: "Windows 通知", Value: "system"}, {Label: "企业微信", Value: "wechat-work"}, {Label: "magpie 插件转发", Value: "magpie"}}, "system")
+				ch, err = p.Select("测试哪个渠道", testChannelOptions(), "system")
 			}
 			if err == nil && ch == "magpie" {
 				err = forwardTest(ctx, s, path, id)
@@ -136,7 +182,7 @@ func runSetup(s Streams, path string, p Prompter) error {
 		fmt.Fprintln(s.Stdout, "事件将转发给 magpie 插件；可在「测试通知」里选择 magpie 插件转发来验证。")
 		return nil
 	}
-	channels, err := p.MultiSelect("通知渠道（空格选择，回车确认）", []PromptOption{{Label: "Windows 通知（支持 WSL）", Value: "system"}, {Label: "企业微信机器人", Value: "wechat-work"}}, selectedChannels(n.Channels))
+	channels, err := p.MultiSelect("通知渠道（空格选择，回车确认）", channelMenuOptions(), config.EnabledChannels(n.Channels))
 	if err != nil {
 		return err
 	}
@@ -144,10 +190,12 @@ func runSetup(s Streams, path string, p Prompter) error {
 		return fmt.Errorf("请至少选择一个渠道；临时关闭请使用启用 / 关闭菜单")
 	}
 	selected := n.Channels
-	selected.System.Enabled = has(channels, "system")
-	selected.WechatWork.Enabled = has(channels, "wechat-work")
+	if err := config.ApplyChannelSelection(&selected, channels); err != nil {
+		return err
+	}
 	if selected.WechatWork.Enabled {
-		webhook := strings.TrimSpace(os.Getenv("AGENT_NOTIFY_WECOM_WEBHOOK"))
+		wecomSpec, _ := config.LookupChannel("wechat-work")
+		webhook := strings.TrimSpace(os.Getenv(wecomSpec.EnvVar))
 		if webhook == "" && selected.WechatWork.WebhookURL != "" {
 			keep, err := p.Confirm("已有企业微信 Webhook，继续使用？", true)
 			if err != nil {
@@ -168,10 +216,9 @@ func runSetup(s Streams, path string, p Prompter) error {
 			return err
 		}
 	}
-	labels := map[string]string{"permission_required": "等待授权", "input_required": "等待输入", "run_completed": "运行完成", "run_failed": "运行失败", "run_interrupted": "运行中断", "subagent_completed": "子代理完成", "tool_failed": "工具失败"}
 	opts := []PromptOption{}
 	for _, event := range config.Events(id) {
-		opts = append(opts, PromptOption{Label: labels[event], Value: event})
+		opts = append(opts, PromptOption{Label: config.EventDisplayName(event), Value: event})
 	}
 	events, err := p.MultiSelect("需要接收的事件", opts, n.Events)
 	if err != nil {

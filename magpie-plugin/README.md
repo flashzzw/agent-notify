@@ -105,14 +105,16 @@ Go 一侧转发失败的原因在那一侧的 `~/.agent-notify/agent-notify.log`
 ## 它怎么运行
 
 - `notify.hooks.mjs`：magpie 的异步网关钩子，跑在 magpie 的 Bun 宿主里。回合状态只在内存里，magpie 重启后忘掉。钩子不改请求，发送在后台进行，每个渠道 10 秒超时。
-- `service.mjs`：只监听 `127.0.0.1` 的本地服务，接收 hook 上报。端口和随机口令写在 `~/.agent-notify/magpie-endpoint.json`（magpie 所在系统的用户主目录），每个请求都要带口令；`Host` 只认本服务自己。
+- `service.mjs`：只监听 `127.0.0.1` 的单次本地 HTTP 服务与健康探测，接收 hook 上报。端口和随机口令原子写入 `~/.agent-notify/magpie-endpoint.json`（magpie 所在系统的用户主目录），每个请求都要带口令；`Host` 只认本服务自己。
+- `lifecycle.mjs`：管理本地服务的后台生命周期；`server()` 遇端口占用时零等待转入后台 `unref()` 接管（区分同插件旧宿主与外部占用），支持端口切换的代际取消。
+- `host-options.mjs`：读取 magpie 配置目录下 `plugins.json` 中本插件选项的独立 `adapter`，供不走网关的 hook 上报获取最新设置。
 - `hub.mjs`：两个来源在这里汇合，统一过滤、算用时、去重、发送。
 - `toast.mjs`：经 Windows PowerShell 调 WinRT。请求内容以 Base64 走 stdin，脚本是固定常量。
 
 ## 已知限制
 
 - Windows 系统通知需要 Windows 或 WSL 互操作；其他系统上这个渠道报错并记日志。
-- 终端里每条 `magpie` 命令会启动自己的插件宿主，可能短暂占用上报端口；应用里的宿主会在几秒内重试接回。这期间上报的事件照常发送，但「回合开始」记在了那个临时宿主里，随后一条完成通知可能不带用时。
+- 终端里每条 `magpie` 命令会启动自己的插件宿主，可能短暂占用上报端口；应用里的宿主会在后台持续等待其让出并自动接回。这期间上报的事件照常发送，但「回合开始」记在了那个临时宿主里，随后一条完成通知可能不带用时。
 - Claude Code 后台子代理未结束时主会话的 `Stop` hook 会先报完成（网关来源没有这个问题）。
 - 没装 hook 的 Agent 按 Esc：magpie 只告诉钩子「回复没传完」，和上游失败分不开。`failureHoldSeconds` 内会话没有继续，就会收到一条「失败」。
 - magpie 换插件宿主时（更新插件、改选项、内存回收），旧宿主如果还在应答调用，最多再活 10 分钟。这期间两个宿主各记各的，同一个回合可能发两条。

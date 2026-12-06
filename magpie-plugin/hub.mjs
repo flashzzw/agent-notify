@@ -7,6 +7,9 @@ import { now } from "./clock.mjs"
 import { options, activeChannels, EVENTS } from "./options.mjs"
 import { agentId, build, buildSignIn, originKind, originOf } from "./message.mjs"
 import { send } from "./channels.mjs"
+import eventSchemaModule from "./page/events-schema.js"
+
+const { TIMED_EVENTS, TURN_END_EVENTS } = eventSchemaModule
 
 // 有 hook 上报的这段时间内，网关判定的回合结束不再发：hook 的事件更全（授权、
 // 输入），两边都发就是重复。「有 hook 上报」按两种方式认：
@@ -15,12 +18,13 @@ import { send } from "./channels.mjs"
 //   可能叫它 claude-desktop。
 // - 同名 Agent 在同一侧（WSL / Windows）报过。请求不带会话 id 的 Agent 只能这样认。
 const HOOK_ACTIVE = 12 * 3600 * 1000
-// hook 自己会报「回合失败」的 Agent（Go 端 config.Events 里有 run_failed 的那些）。
+// hook 自己会报「回合失败」的 Agent（与 Go 端 config.AgentsReportingEvent("run_failed") 严格对齐，
+// 由 contracts/magpie-event-v1.json 双向契约守卫）。
 // 其余的（Codex）hook 没有失败事件：网关判定的失败对它照发，否则两边都不出声。
-// Go 端给某个 Agent 加了失败事件时，这里同步加上。
-const HOOK_REPORTS_FAILURE = new Set(["claude", "omo"])
+export const HOOK_REPORTS_FAILURE = new Set(["claude", "omo"])
 // 回合结束的两种事件：两个来源都可能报同一次
-const ENDS = new Set(["run_completed", "run_failed"])
+const ENDS = new Set(TURN_END_EVENTS)
+const TIMED = new Set(TIMED_EVENTS)
 // 中断的 hook 和网关看到那次请求断掉，前后差不了这么久
 const INTERRUPT_SLACK = 30 * 1000
 const STALE = 24 * 3600 * 1000
@@ -164,7 +168,7 @@ function route(ev, rawOptions) {
     ms = start === undefined ? undefined : t - start
   }
   // 太短的回合不值得打扰；等待授权和等待输入没有用时，永远即时
-  if (Number.isFinite(ms) && ms < o.minSeconds * 1000 && ["run_completed", "run_failed", "run_interrupted", "subagent_completed"].includes(ev.kind)) {
+  if (Number.isFinite(ms) && ms < o.minSeconds * 1000 && TIMED.has(ev.kind)) {
     return skipped("too short")
   }
 
@@ -207,6 +211,10 @@ export function emitSignIn(ev, rawOptions) {
   prune(accountAt, t)
   dispatch(o, buildSignIn(ev, o, t), `account provider=${safe(ev.provider)} state=${ev.state}`)
   return { sent: true }
+}
+
+export function logLine(line) {
+  log(line)
 }
 
 // 测试用：等发送和日志都落地；清空所有状态并指定日志文件（"" 表示不写日志）

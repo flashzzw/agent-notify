@@ -18,7 +18,6 @@ func ResolveWorkspace(fromPayload string) string {
 		return filepath.Clean(fromPayload)
 	}
 	for _, key := range []string{
-		"GROK_WORKSPACE_ROOT",
 		"CLAUDE_PROJECT_DIR",
 		"PWD",
 	} {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/hookinstall"
 )
 
 func TestExtensionRoutesSettledAndBlockedEvents(t *testing.T) {
@@ -17,7 +17,7 @@ func TestExtensionRoutesSettledAndBlockedEvents(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-notify.mjs")
-	if err := Install(path, "C:/通知/agent-notify.exe", "C:/配置/config.yaml"); err != nil {
+	if err := Install(path, "C:/通知/agent-notify.exe", hookinstall.Options{ConfigPath: "C:/配置/config.yaml"}); err != nil {
 		t.Fatal(err)
 	}
 	testPath := filepath.Join(dir, "verify.mjs")
@@ -79,7 +79,7 @@ func TestInstallAndUninstallProtectUnrelatedFiles(t *testing.T) {
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Install(path, "/bin/agent-notify", ""); err == nil {
+	if err := Install(path, "/bin/agent-notify", hookinstall.Options{}); err == nil {
 		t.Fatal("overwrote unrelated file")
 	}
 	if err := Uninstall(path); err == nil {
@@ -100,7 +100,7 @@ func TestExtensionReportsTurnStartAndReplyWhenForwarding(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-notify.mjs")
-	if err := InstallWithOptions(path, "/bin/agent-notify", common.InstallOptions{TurnEvents: true}); err != nil {
+	if err := Install(path, "/bin/agent-notify", hookinstall.Options{TurnEvents: true}); err != nil {
 		t.Fatal(err)
 	}
 	testPath := filepath.Join(dir, "verify.mjs")
@@ -142,7 +142,7 @@ assert.equal(calls.length,before);
 	}
 	// 默认安装不上报回合开始。
 	plain := filepath.Join(dir, "plain.mjs")
-	if err := Install(plain, "/bin/agent-notify", ""); err != nil {
+	if err := Install(plain, "/bin/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(plain)

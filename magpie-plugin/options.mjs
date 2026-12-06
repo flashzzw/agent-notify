@@ -1,16 +1,20 @@
 // 插件选项：唯一的一份配置，存在 magpie 的 plugins.json 里，由配置页或
 // `magpie plugin options` 修改。这里只做归一化，任何输入都不会抛错。
+// 渠道与事件默认值、归一化与校验规则全部来自共享 schema（page/{channels,events}-schema.js）。
+import channelSchemaModule from "./page/channels-schema.js"
+import eventSchemaModule from "./page/events-schema.js"
 
-// 可订阅的事件。网关只能看到 run_completed / run_failed；其余来自 Agent 的 hook。
-export const EVENTS = [
-  "permission_required",
-  "input_required",
-  "run_completed",
-  "run_failed",
-  "run_interrupted",
-  "subagent_completed",
-  "tool_failed",
-]
+const {
+  CHANNEL_SCHEMAS,
+  defaultChannels,
+  normalizeChannels,
+  validateChannel,
+  isChannelActive,
+} = channelSchemaModule
+
+const { EVENTS, DEFAULT_EVENTS } = eventSchemaModule
+
+export { EVENTS }
 
 export const DEFAULT_PORT = 3497
 
@@ -18,11 +22,8 @@ export const defaults = {
   enabled: true,
   port: DEFAULT_PORT,
   lang: "zh",
-  channels: {
-    toast: { enabled: true },
-    wecom: { enabled: false, webhook: "" },
-  },
-  events: ["permission_required", "input_required", "run_completed", "run_failed"],
+  channels: defaultChannels(),
+  events: [...DEFAULT_EVENTS],
   agents: [],
   minSeconds: 0,
   cooldownSeconds: 30,
@@ -43,31 +44,15 @@ const num = (v, fallback, min, max) => {
 const list = (v) => Array.isArray(v) ? v.map(String).map((s) => s.trim()).filter(Boolean)
   : typeof v === "string" && v ? v.split(",").map((s) => s.trim()).filter(Boolean) : null
 
-// 只接受企业微信群机器人的 HTTPS 地址；回环 HTTP 仅用于本地测试。
-// 地址里带着机器人密钥，所以任何报错都不回显它。
-export function wecomWebhookOK(value) {
-  let u
-  try { u = new URL(String(value ?? "")) } catch { return false }
-  if (u.username || u.password || u.hash) return false
-  if (u.protocol === "https:" && u.hostname === "qyapi.weixin.qq.com" && u.pathname === "/cgi-bin/webhook/send" && u.searchParams.get("key")) return true
-  return u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
-}
+export { CHANNEL_SCHEMAS, validateChannel }
 
 export function options(raw) {
   const r = isObj(raw) ? raw : {}
-  const ch = isObj(r.channels) ? r.channels : {}
-  const toast = isObj(ch.toast) ? ch.toast : {}
-  const wecom = isObj(ch.wecom) ? ch.wecom : {}
-  const webhook = typeof wecom.webhook === "string" ? wecom.webhook.trim() : ""
-  const o = {
+  return {
     enabled: r.enabled !== false,
     port: Math.trunc(num(r.port, DEFAULT_PORT, 1, 65535)) || DEFAULT_PORT,
     lang: r.lang === "en" ? "en" : "zh",
-    channels: {
-      toast: { enabled: toast.enabled !== false },
-      // 没填地址或地址不合规就当作没开，免得把通知内容发到别处
-      wecom: { enabled: wecom.enabled === true && wecomWebhookOK(webhook), webhook },
-    },
+    channels: normalizeChannels(r.channels),
     events: (list(r.events) ?? defaults.events).filter((e) => EVENTS.includes(e)),
     agents: list(r.agents) ?? [],
     minSeconds: num(r.minSeconds, defaults.minSeconds, 0, 24 * 3600),
@@ -80,11 +65,12 @@ export function options(raw) {
     accountCooldownMinutes: num(r.accountCooldownMinutes, defaults.accountCooldownMinutes, 0, 24 * 60),
     allOrigins: r.allOrigins === true,
   }
-  return o
 }
 
-// 实际会发送的渠道名；总开关关掉时为空。
+// 实际会发送的渠道名：总开关关闭时为空；单个渠道需同时满足用户开启且配置合法。
 export function activeChannels(o) {
-  if (!o.enabled) return []
-  return ["toast", "wecom"].filter((name) => o.channels[name].enabled)
+  if (!o?.enabled) return []
+  return CHANNEL_SCHEMAS
+    .filter((schema) => isChannelActive(schema, o.channels?.[schema.id]))
+    .map((schema) => schema.id)
 }

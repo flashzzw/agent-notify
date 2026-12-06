@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/hookinstall"
 	"github.com/flashzzw/agent-notify/internal/notify"
 )
 
@@ -39,7 +39,7 @@ func TestParseMessageNewEventsFallBackToDefaultBody(t *testing.T) {
 	}
 }
 func TestRenderDoesNotContainFocusOrShellInterpolation(t *testing.T) {
-	s := string(render("C:/工具/agent-notify.exe", common.InstallOptions{ConfigPath: "C:/配置/config.yaml"}))
+	s := string(render("C:/工具/agent-notify.exe", hookinstall.Options{ConfigPath: "C:/配置/config.yaml"}))
 	if strings.Contains(s, "anfocus") || strings.Contains(s, "$(") {
 		t.Fatal("unsafe extension")
 	}

@@ -1,15 +1,16 @@
-// 把一个归一化事件变成通知文案。所有渠道都用纯文本：模型回复里的
-// markdown 标记先去掉再截断，企业微信和 Toast 都不渲染 markdown。
+// 把一个归一化事件变成统一通知对象：既有默认纯文本视图（emoji / title / body，
+// 供去重哈希和纯文本渠道直接消费），又携带完整结构化字段（供富文本/webhook 渠道按需排版）。
+// 模型回复里的 markdown 标记先去掉再截断，纯文本渠道不渲染 markdown。
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import eventSchemaModule from "./page/events-schema.js"
+
+const { EVENT_EMOJI, EVENT_NOTIFY_LABELS, TIMED_EVENTS } = eventSchemaModule
 
 const words = {
   zh: {
-    kinds: {
-      run_completed: "完成", run_failed: "失败", permission_required: "等待授权", input_required: "等待输入",
-      run_interrupted: "已中断", subagent_completed: "子代理完成", tool_failed: "工具失败", test: "测试通知",
-    },
+    kinds: EVENT_NOTIFY_LABELS.zh,
     took: "用时", model: "模型：", tool: "工具：", from: "来源：", h: "小时", min: "分钟", s: "秒",
     testBody: "配置成功，这是一条测试通知。",
     signedOut: (p, a) => `${p} 账号 ${a} 已登出`,
@@ -17,10 +18,7 @@ const words = {
     signInAgain: "请在 magpie 中重新登录。",
   },
   en: {
-    kinds: {
-      run_completed: "done", run_failed: "failed", permission_required: "needs approval", input_required: "needs input",
-      run_interrupted: "interrupted", subagent_completed: "subagent done", tool_failed: "tool failed", test: "test",
-    },
+    kinds: EVENT_NOTIFY_LABELS.en,
     took: "took", model: "Model: ", tool: "Tool: ", from: "From: ", h: "h", min: "min", s: "s",
     testBody: "It works. This is a test notification.",
     signedOut: (p, a) => `${p} account ${a} signed out`,
@@ -29,10 +27,7 @@ const words = {
   },
 }
 
-const emoji = {
-  run_completed: "✅", run_failed: "❌", permission_required: "🔐", input_required: "⌨️",
-  run_interrupted: "🛑", subagent_completed: "🤖", tool_failed: "⚠️", test: "🔔",
-}
+const emoji = EVENT_EMOJI
 
 const names = {
   claude: "Claude Code", "claude-desktop": "Claude Desktop", codex: "Codex", omo: "Oh My OpenCode", gemini: "Gemini CLI",
@@ -40,7 +35,7 @@ const names = {
 }
 
 // 回合有起止的事件才显示用时
-const TIMED = new Set(["run_completed", "run_failed", "run_interrupted", "subagent_completed"])
+const TIMED = new Set(TIMED_EVENTS)
 
 export const agentId = (agent) => {
   const a = String(agent ?? "").trim().toLowerCase()
@@ -123,27 +118,58 @@ export function cut(text, max) {
   return points.length > max ? `${points.slice(0, max).join("")}…` : text
 }
 
-// ev: { agent, kind, cwd, origin, model, tool, text, ms }
-// 返回 { emoji, title, body, agent, kind, project, origin }
+// ev: { source, agent, kind, cwd, origin, model, tool, text, ms }
+// 返回统一通知对象：基准文案 + 完整结构化事件元数据。
 export function build(ev, o) {
-  const w = words[o.lang] ?? words.zh
+  const lang = o?.lang === "en" ? "en" : "zh"
+  const w = words[lang]
   const agent = agentId(ev.agent)
-  const project = projectOf(ev.cwd)
-  const title = `${agentName(agent)} ${w.kinds[ev.kind] ?? ev.kind}${project ? ` · ${project}` : ""}`
-  const lines = []
-  if (TIMED.has(ev.kind) && Number.isFinite(ev.ms) && ev.ms >= 0) lines.push(`${w.took} ${duration(ev.ms, w)}`)
-  if (ev.tool) lines.push(`${w.tool}${cut(plain(ev.tool), 80)}`)
-  if (ev.model) lines.push(`${w.model}${ev.model}`)
-  const from = originLabel(ev.origin)
-  if (from) lines.push(`${w.from}${from}`)
+  const displayAgent = agentName(agent)
+  const kindLabel = w.kinds[ev.kind] ?? ev.kind
+  const cwd = typeof ev.cwd === "string" ? ev.cwd : ""
+  const project = projectOf(cwd)
+  const title = `${displayAgent} ${kindLabel}${project ? ` · ${project}` : ""}`
+  const durationMs = TIMED.has(ev.kind) && Number.isFinite(ev.ms) && ev.ms >= 0 ? ev.ms : null
+  const tool = ev.tool ? cut(plain(ev.tool), 80) : ""
+  const model = typeof ev.model === "string" ? ev.model : ""
+  const origin = typeof ev.origin === "string" ? ev.origin : ""
+  const from = originLabel(origin)
   const text = ev.kind === "test" ? w.testBody : o.includeText && o.maxTextLength ? cut(plain(ev.text), o.maxTextLength) : ""
+
+  const lines = []
+  if (durationMs !== null) lines.push(`${w.took} ${duration(durationMs, w)}`)
+  if (tool) lines.push(`${w.tool}${tool}`)
+  if (model) lines.push(`${w.model}${model}`)
+  if (from) lines.push(`${w.from}${from}`)
   if (text) lines.push("", text)
-  return { emoji: emoji[ev.kind] ?? "🔔", title, body: lines.join("\n"), agent, kind: ev.kind, project, origin: ev.origin ?? "" }
+
+  return {
+    emoji: emoji[ev.kind] ?? "🔔",
+    title,
+    body: lines.join("\n"),
+    kind: ev.kind,
+    source: typeof ev.source === "string" ? ev.source : "",
+    lang,
+    agent,
+    agentName: displayAgent,
+    kindLabel,
+    project,
+    cwd,
+    origin,
+    originLabel: from,
+    model,
+    tool,
+    durationMs,
+    text,
+    account: null,
+  }
 }
 
-// 账号需要重新登录（magpie 的 onSignIn）。只带供应商和账号名，没有令牌和原因文本。
+// 账号需要重新登录（magpie 的 onSignIn）。与 Agent event 共用同一通知对象形状。
+// 只带供应商和账号名，没有令牌和原因文本。
 export function buildSignIn(ev, o, nowMs) {
-  const w = words[o.lang] ?? words.zh
+  const lang = o?.lang === "en" ? "en" : "zh"
+  const w = words[lang]
   const provider = String(ev.providerName || ev.provider || "magpie")
   const account = String(ev.account ?? "")
   let days = 0
@@ -152,8 +178,24 @@ export function buildSignIn(ev, o, nowMs) {
     days = Number.isFinite(at) ? Math.max(1, Math.ceil((at - nowMs) / 86_400_000)) : 1
   }
   return {
-    emoji: "⚠️", title: days ? w.ending(provider, account, days) : w.signedOut(provider, account),
-    body: w.signInAgain, agent: "", kind: "account", project: "", origin: "",
+    emoji: emoji.account,
+    title: days ? w.ending(provider, account, days) : w.signedOut(provider, account),
+    body: w.signInAgain,
+    kind: "account",
+    source: "account",
+    lang,
+    agent: "",
+    agentName: "",
+    kindLabel: w.kinds.account,
+    project: "",
+    cwd: "",
+    origin: "",
+    originLabel: "",
+    model: "",
+    tool: "",
+    durationMs: null,
+    text: w.signInAgain,
+    account: { provider, account, state: String(ev.state ?? ""), days },
   }
 }
 

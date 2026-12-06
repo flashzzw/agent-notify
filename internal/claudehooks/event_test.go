@@ -24,8 +24,8 @@ func TestParsePermissionRequest(t *testing.T) {
 	if msg.Event != "permission_required" {
 		t.Fatalf("Event = %q, want permission_required", msg.Event)
 	}
-	if msg.Agent != "claude_code" {
-		t.Fatalf("Agent = %q, want claude_code", msg.Agent)
+	if msg.Agent != "claude" {
+		t.Fatalf("Agent = %q, want claude", msg.Agent)
 	}
 }
 
@@ -42,8 +42,8 @@ func TestParseNotificationWaitingInput(t *testing.T) {
 	if msg.Event != "input_required" {
 		t.Fatalf("Event = %q, want input_required", msg.Event)
 	}
-	if msg.Agent != "claude_code" {
-		t.Fatalf("Agent = %q, want claude_code", msg.Agent)
+	if msg.Agent != "claude" {
+		t.Fatalf("Agent = %q, want claude", msg.Agent)
 	}
 	if msg.Body != "提示: " {
 		t.Fatalf("Body = %q, want %q", msg.Body, "提示: ")
@@ -60,8 +60,8 @@ func TestParseNotificationNeedsInputVariant(t *testing.T) {
 	if msg.Event != "input_required" {
 		t.Fatalf("Event = %q, want input_required", msg.Event)
 	}
-	if msg.Agent != "claude_code" {
-		t.Fatalf("Agent = %q, want claude_code", msg.Agent)
+	if msg.Agent != "claude" {
+		t.Fatalf("Agent = %q, want claude", msg.Agent)
 	}
 	if msg.Body != "提示: please confirm" {
 		t.Fatalf("Body = %q, want %q", msg.Body, "提示: please confirm")
@@ -140,8 +140,8 @@ func TestParseStopFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMessage() error = %v", err)
 	}
-	if msg.Event != "run_failed" || msg.Agent != "claude_code" {
-		t.Fatalf("Event = %q Agent = %q, want run_failed / claude_code", msg.Event, msg.Agent)
+	if msg.Event != "run_failed" || msg.Agent != "claude" {
+		t.Fatalf("Event = %q Agent = %q, want run_failed / claude", msg.Event, msg.Agent)
 	}
 	if !strings.Contains(msg.Body, "529 overloaded") {
 		t.Fatalf("Body = %q, want last_assistant_message carried", msg.Body)

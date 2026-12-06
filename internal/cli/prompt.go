@@ -7,8 +7,9 @@ import (
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/AlecAivazis/survey/v2/terminal"
-	"github.com/flashzzw/agent-notify/internal/i18n"
 )
+
+const multiSelectHelpText = "[↑↓ 移动, 空格 选择/取消, Enter 确认] "
 
 // ErrCancelled 表示用户按 Ctrl+C 取消操作
 var ErrCancelled = errors.New("用户取消")
@@ -184,7 +185,7 @@ func (p *surveyPrompter) askOpts() []survey.AskOpt {
 		survey.WithFilter(selectFilter),
 		survey.WithIcons(func(icons *survey.IconSet) {
 			icons.Question.Text = "?"
-			icons.Help.Text = i18n.T("prompt.help.multiselect")
+			icons.Help.Text = multiSelectHelpText
 			icons.MarkedOption.Text = "[✓]"   // 多选选中项使用对号
 			icons.UnmarkedOption.Text = "[ ]" // 多选未选中项
 		}),

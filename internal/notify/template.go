@@ -15,6 +15,7 @@ func ApplyTemplates(msg Message, titleTemplate, bodyTemplate string) Message {
 	replacer := strings.NewReplacer(templatePairs(msg)...)
 	if titleTemplate != "" {
 		msg.Title = replacer.Replace(titleTemplate)
+		msg.CustomTitle = true
 	}
 	if bodyTemplate != "" {
 		msg.Body = replacer.Replace(bodyTemplate)

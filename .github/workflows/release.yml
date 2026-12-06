@@ -25,8 +25,51 @@ jobs:
       - run: go test ./...
       - run: go vet ./...
 
+  magpie-plugin:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: Run magpie-plugin tests
+        run: bun test magpie-plugin
+      - name: Setup Node for pack verification
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check npm pack contents
+        if: runner.os == 'Linux'
+        working-directory: magpie-plugin
+        shell: bash
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const [{ files }] = JSON.parse(require("node:fs").readFileSync(process.env.RUNNER_TEMP + "/pack.json", "utf8"))
+            const paths = new Set(files.map((f) => f.path))
+            for (const required of [
+              "index.mjs", "notify.hooks.mjs", "hub.mjs", "service.mjs", "lifecycle.mjs",
+              "host-options.mjs", "channels.mjs", "toast.mjs", "toast.ps1", "message.mjs",
+              "options.mjs", "page/index.html", "page/channels-schema.js", "page/events-schema.js",
+              "page/app.js", "page/package.json", "icons/claude.png"
+            ]) {
+              if (!paths.has(required)) throw new Error(`missing required npm file: ${required}`)
+            }
+            for (const p of paths) {
+              if (p.startsWith("tests/") || p.startsWith("fixtures/") || p.includes("contracts/")) {
+                throw new Error(`unexpected dev/test file in npm pack: ${p}`)
+              }
+            }
+            console.log(`npm pack verified (${paths.size} files)`)
+          '
+
   publish:
-    needs: test
+    needs: [test, magpie-plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write

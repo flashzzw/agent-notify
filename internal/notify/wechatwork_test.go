@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -71,8 +72,8 @@ func TestWechatWorkSenderSendSuccess(t *testing.T) {
 	if !ok || content == "" {
 		t.Fatal("text.content is missing or empty")
 	}
-	if !strings.Contains(content, "Claude Code 等待授权") {
-		t.Errorf("content should contain message title, got: %s", content)
+	if !strings.Contains(content, "Claude Code · 等待授权") {
+		t.Errorf("content should contain formatted WeCom title, got: %s", content)
 	}
 	if !strings.Contains(content, "需要授权 xxx 操作") {
 		t.Errorf("content should contain message body, got: %s", content)
@@ -228,5 +229,87 @@ func TestWechatWorkTextPreservesCustomTitleAndOmitsMissingMetadata(t *testing.T)
 		if strings.Contains(content, field) {
 			t.Errorf("empty metadata %q should be omitted", field)
 		}
+	}
+}
+
+func TestWechatWorkRespectsCustomTitleAndDomainEventExtraction(t *testing.T) {
+	// 显式标记 CustomTitle 时，即使内容恰好等于默认标题，企微也不得改写为「·」分隔。
+	explicit := Message{
+		Agent:       "claude",
+		Event:       "permission_required",
+		Title:       FormatTitle("claude", "permission_required"),
+		Body:        "内容",
+		CustomTitle: true,
+	}
+	if content := captureWechatText(t, explicit); !strings.HasPrefix(content, "🔐 Claude Code 等待授权\n") {
+		t.Fatalf("explicit CustomTitle was rewritten: %q", content)
+	}
+
+	// ApplyTemplates 渲染标题模板后应自动设置 CustomTitle，避免被企微反推改写。
+	templated := ApplyTemplates(Message{
+		Agent: "claude",
+		Event: "permission_required",
+		Title: FormatTitle("claude", "permission_required"),
+		Body:  "内容",
+	}, "{agentName} {event}", "")
+	if !templated.CustomTitle {
+		t.Fatal("ApplyTemplates with titleTemplate must mark CustomTitle=true")
+	}
+	if content := captureWechatText(t, templated); !strings.HasPrefix(content, "🔐 Claude Code 等待授权\n") {
+		t.Fatalf("templated title was rewritten: %q", content)
+	}
+
+	// DomainEvent 仅保留纯领域事件字段，剥离本机渲染字段。
+	full := Message{
+		Agent:       "claude_code",
+		Event:       "tool_failed",
+		SessionID:   "s1",
+		Workspace:   "/work/app",
+		Title:       "本机标题",
+		Body:        "本机正文",
+		CustomTitle: true,
+		Tool:        "Bash",
+		Detail:      "Exit code 1",
+		Model:       "claude-opus",
+	}
+	wantDomain := Event{
+		Agent:     "claude_code",
+		Event:     "tool_failed",
+		SessionID: "s1",
+		Workspace: "/work/app",
+		Tool:      "Bash",
+		Detail:    "Exit code 1",
+		Model:     "claude-opus",
+	}
+	if got := full.DomainEvent(); got != wantDomain {
+		t.Fatalf("DomainEvent() = %+v, want %+v", got, wantDomain)
+	}
+}
+
+func TestWechatWorkSenderHonorsCallerDeadline(t *testing.T) {
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := NewWechatWorkSender(srv.URL+"?key=secret-timeout").Send(ctx, Message{Title: "t", Body: "b"})
+	if err == nil {
+		t.Fatal("Send() expected timeout error")
+	}
+	if strings.Contains(err.Error(), "secret-timeout") {
+		t.Fatalf("timeout error leaked secret: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Send() ignored caller 40ms deadline, took %v", elapsed)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -191,9 +192,43 @@ func TestDispatchLogsWhenFallbackUnavailable(t *testing.T) {
 func TestDispatchDropsTurnStartedWithoutForwarding(t *testing.T) {
 	f := newForwardFixture(t, "127.0.0.1:1", pluginToken, "run_completed", "turn_started")
 	f.cfg.Magpie.Enabled = false
-	f.cfg.Notify.ClaudeCode.Channels.System.Enabled = false
+	_, claudeNotify, _ := f.cfg.Target("claude")
+	claudeNotify.Channels.System.Enabled = false
 	f.dispatch(t, "turn_started")
 	if len(f.toast.sent) != 0 || f.log() != "" {
 		t.Fatalf("turn_started must be dropped silently: toast=%+v log=%s", f.toast.sent, f.log())
+	}
+}
+
+func TestHandleLogsParseFailureAndDispatchesValidEvent(t *testing.T) {
+	rec := newWecomRecorder(t)
+	f := newForwardFixture(t, "127.0.0.1:1", pluginToken, "run_completed")
+	f.cfg.Magpie.Enabled = false
+	_, claudeNotify, _ := f.cfg.Target("claude")
+	claudeNotify.Channels.System.Enabled = false
+	claudeNotify.Channels.WechatWork.Enabled = true
+	claudeNotify.Channels.WechatWork.WebhookURL = rec.server.URL
+
+	// 解析失败只写 skip event 日志，不中断流程
+	if err := Handle(context.Background(), f.cfg, f.statePath, f.logPath, strings.NewReader("bad"), func(io.Reader) (notify.Message, error) {
+		return notify.Message{}, errors.New("broken payload")
+	}); err != nil {
+		t.Fatalf("Handle() on parse error returned %v", err)
+	}
+	if !strings.Contains(f.log(), "skip event: broken payload") {
+		t.Fatalf("log = %q, want skip event entry", f.log())
+	}
+	if len(rec.bodies) != 0 {
+		t.Fatalf("parse failure must not dispatch notifications, got %+v", rec.bodies)
+	}
+
+	// 解析成功正常进入 Dispatch
+	if err := Handle(context.Background(), f.cfg, f.statePath, f.logPath, strings.NewReader("ok"), func(io.Reader) (notify.Message, error) {
+		return notify.Message{Agent: "claude", Event: "run_completed", Title: "自定义完成", Body: "ok"}, nil
+	}); err != nil {
+		t.Fatalf("Handle() dispatch returned %v", err)
+	}
+	if len(rec.bodies) != 1 || !strings.Contains(rec.bodies[0], "自定义完成") {
+		t.Fatalf("expected 1 dispatched notification, got %+v", rec.bodies)
 	}
 }

@@ -37,7 +37,8 @@ const (
 // ErrNoEndpoint 表示找不到可用的端点文件：插件没装、没启动，或路径不对。
 var ErrNoEndpoint = errors.New("未找到 magpie 插件的端点文件（插件未启动，或 magpie.endpoint_file 不正确）")
 
-// Event 是与插件约定的上报内容；空字段不出现在请求体里。
+// Event 是与 magpie 插件约定的 v1 线协议上报载荷；空字段不出现在请求体里。
+// 共享契约夹具见仓库 contracts/magpie-event-v1.json。
 type Event struct {
 	V       int    `json:"v"`
 	Agent   string `json:"agent"`
@@ -48,7 +49,6 @@ type Event struct {
 	Tool    string `json:"tool,omitempty"`
 	Text    string `json:"text,omitempty"`
 	Model   string `json:"model,omitempty"`
-	At      int64  `json:"at"`
 }
 
 // Endpoint 是解析出的上报目标。Token 只进请求头，不进任何错误或日志。
@@ -59,20 +59,28 @@ type Endpoint struct {
 	pid   int
 }
 
-// EventFromMessage 把解析器产出的消息转成上报事件。
-func EventFromMessage(msg notify.Message) Event {
+// EventFromDomain 把纯领域事件转成 v1 线协议上报载荷。
+func EventFromDomain(ev notify.Event) Event {
+	agent := config.NormalizeAgent(ev.Agent)
+	if agent == "" {
+		agent = strings.ToLower(strings.TrimSpace(ev.Agent))
+	}
 	return Event{
 		V:       protocolVersion,
-		Agent:   config.NormalizeAgent(msg.Agent),
-		Event:   msg.Event,
-		Session: msg.SessionID,
-		CWD:     msg.Workspace,
+		Agent:   agent,
+		Event:   ev.Event,
+		Session: ev.SessionID,
+		CWD:     ev.Workspace,
 		Origin:  Origin(),
-		Tool:    msg.Tool,
-		Text:    common.TruncateRunes(strings.TrimSpace(msg.Detail), maxTextRunes),
-		Model:   msg.Model,
-		At:      time.Now().UnixMilli(),
+		Tool:    ev.Tool,
+		Text:    common.TruncateRunes(strings.TrimSpace(ev.Detail), maxTextRunes),
+		Model:   ev.Model,
 	}
+}
+
+// EventFromMessage 把通知消息剥离本机渲染字段后转成 v1 上报事件。
+func EventFromMessage(msg notify.Message) Event {
+	return EventFromDomain(msg.DomainEvent())
 }
 
 // Origin 说明事件来自哪一侧，让同一个群或同一块屏幕上能分清 WSL 与 Windows。

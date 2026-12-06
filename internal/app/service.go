@@ -3,25 +3,14 @@ package app
 
 import (
 	"fmt"
-	"github.com/flashzzw/agent-notify/internal/agentintegrations"
-	"github.com/flashzzw/agent-notify/internal/common"
-	"github.com/flashzzw/agent-notify/internal/config"
 	"os"
 	"path/filepath"
-)
 
-func Integration(agent string) (agentintegrations.Integration, error) {
-	switch config.NormalizeAgent(agent) {
-	case "claude":
-		return agentintegrations.NewClaudeIntegration(), nil
-	case "codex":
-		return agentintegrations.NewCodexIntegration(), nil
-	case "omo":
-		return agentintegrations.NewOpenCodeIntegration(), nil
-	default:
-		return nil, fmt.Errorf("unsupported agent %q (claude, codex, omo)", agent)
-	}
-}
+	"github.com/flashzzw/agent-notify/internal/agents"
+	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/config"
+	"github.com/flashzzw/agent-notify/internal/hookinstall"
+)
 
 type Setup struct {
 	Agent        string
@@ -41,7 +30,7 @@ func Configure(configPath string, req Setup) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	integration, err := Integration(req.Agent)
+	ag, err := agents.Get(req.Agent)
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +40,7 @@ func Configure(configPath string, req Setup) (string, error) {
 	}
 	path := req.SettingsPath
 	if path == "" {
-		path, err = integration.SettingsPath(req.Scope)
+		path, err = ag.SettingsPath(req.Scope)
 		if err != nil {
 			return "", err
 		}
@@ -84,8 +73,8 @@ func Configure(configPath string, req Setup) (string, error) {
 		return "", err
 	}
 	// 回合开始事件只有转发给 magpie 插件时才有人消费；关掉转发后重装会摘掉它。
-	opts := common.InstallOptions{ConfigPath: configPath, TurnEvents: cfg.Magpie.Enabled}
-	if err := integration.InstallWithOptions(path, binaryPath, opts); err != nil {
+	opts := hookinstall.Options{ConfigPath: configPath, TurnEvents: cfg.Magpie.Enabled}
+	if err := ag.Install(path, binaryPath, opts); err != nil {
 		return "", fmt.Errorf("安装未完成（已记录路径，可重试或卸载）: %w", err)
 	}
 	a.Enabled = true
@@ -94,34 +83,38 @@ func Configure(configPath string, req Setup) (string, error) {
 	}
 	return path, nil
 }
+
 func Uninstall(configPath, agent string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
-	ids := config.Agents
-	if agent != "" && agent != "all" {
-		if config.NormalizeAgent(agent) == "" {
-			return fmt.Errorf("unsupported agent %q", agent)
+	var targets []*agents.Agent
+	if agent == "" || agent == "all" {
+		targets = agents.All()
+	} else {
+		ag, err := agents.Get(agent)
+		if err != nil {
+			return err
 		}
-		ids = []string{agent}
+		targets = []*agents.Agent{ag}
 	}
-	for _, id := range ids {
-		integration, _ := Integration(id)
+	for _, ag := range targets {
+		id := ag.ID()
 		a, _, _ := cfg.Target(id)
 		paths := append([]string(nil), a.InstalledPaths...)
 		if len(paths) == 0 {
 			if a.InstallScope == "project" && a.Enabled {
 				return fmt.Errorf("%s 旧配置缺少项目路径，请使用 install --scope project 重新登记后卸载", id)
 			}
-			path, err := integration.SettingsPath("user")
+			path, err := ag.SettingsPath("user")
 			if err != nil {
 				return err
 			}
 			paths = []string{path}
 		}
 		for _, path := range paths {
-			if err := integration.Uninstall(path); err != nil {
+			if err := ag.Uninstall(path); err != nil {
 				return fmt.Errorf("卸载 %s (%s): %w", id, path, err)
 			}
 		}

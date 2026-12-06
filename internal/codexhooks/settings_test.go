@@ -8,35 +8,41 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/hookinstall"
 )
 
-func TestBuildHookSettings_RegistersManagedEvents(t *testing.T) {
-	got := BuildHookSettings("/tmp/agent-notify")
+func TestInstall_RegistersManagedEvents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
+		t.Fatalf("Install() error = %v", err)
+	}
 	wantCommand := `"/tmp/agent-notify" handle-codex-hook`
 	if runtime.GOOS == "windows" {
 		wantCommand = `& '/tmp/agent-notify' handle-codex-hook`
 	}
 
+	got := readSettingsForTest(t, path)
 	hooks, ok := got["hooks"].(map[string]any)
 	if !ok {
 		t.Fatalf("hooks type = %T, want map[string]any", got["hooks"])
 	}
 
 	for _, event := range []string{"PermissionRequest", "Stop", "Interrupt", "SubagentStop"} {
-		items, ok := hooks[event].([]map[string]any)
+		items, ok := hooks[event].([]any)
 		if !ok || len(items) != 1 {
 			t.Fatalf("%s entries missing or invalid: %v", event, hooks[event])
 		}
-		entryHooks, ok := items[0]["hooks"].([]map[string]any)
+		entry, _ := items[0].(map[string]any)
+		entryHooks, ok := entry["hooks"].([]any)
 		if !ok || len(entryHooks) != 1 {
 			t.Fatalf("%s command list missing or invalid", event)
 		}
-		if entryHooks[0]["command"] != wantCommand {
-			t.Fatalf("%s command = %v, want %q", event, entryHooks[0]["command"], wantCommand)
+		cmd, _ := entryHooks[0].(map[string]any)
+		if cmd["command"] != wantCommand {
+			t.Fatalf("%s command = %v, want %q", event, cmd["command"], wantCommand)
 		}
-		if entryHooks[0]["type"] != "command" {
-			t.Fatalf("%s type = %v, want command", event, entryHooks[0]["type"])
+		if cmd["type"] != "command" {
+			t.Fatalf("%s type = %v, want command", event, cmd["type"])
 		}
 	}
 
@@ -49,7 +55,7 @@ func TestBuildHookSettings_RegistersManagedEvents(t *testing.T) {
 	}
 }
 
-func TestInstallWithOptions_UpdatesWindowsHookCommands(t *testing.T) {
+func TestInstall_UpdatesWindowsHookCommands(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("requires Windows hook command generation")
 	}
@@ -61,8 +67,8 @@ func TestInstallWithOptions_UpdatesWindowsHookCommands(t *testing.T) {
 	if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	options := common.InstallOptions{ConfigPath: "C:\\O’Brien $Team`DEV\\config.yaml", TurnEvents: true}
-	if err := InstallWithOptions(path, `C:\O'Brien $Team\agent-notify.exe`, options); err != nil {
+	options := hookinstall.Options{ConfigPath: "C:\\O’Brien $Team`DEV\\config.yaml", TurnEvents: true}
+	if err := Install(path, `C:\O'Brien $Team\agent-notify.exe`, options); err != nil {
 		t.Fatal(err)
 	}
 	hooks := readSettingsForTest(t, path)["hooks"].(map[string]any)
@@ -89,7 +95,7 @@ func TestInstall_MergesExistingHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("Install() error = %v", err)
 	}
 
@@ -117,7 +123,7 @@ func TestInstall_CreatesParentDirectories(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "deeper", "hooks.json")
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("Install() error = %v", err)
 	}
 
@@ -142,7 +148,7 @@ func TestInstall_PreservesUserHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("Install() error = %v", err)
 	}
 
@@ -167,24 +173,21 @@ func TestInstall_Idempotent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hooks.json")
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("first install error = %v", err)
 	}
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("second install error = %v", err)
 	}
 
 	got := readSettingsForTest(t, path)
 	hooks := got["hooks"].(map[string]any)
-	for _, event := range managedEvents {
+	for _, event := range hookSpec.ManagedEvents {
 		entries := hooks[event].([]any)
 		marked := 0
-		for _, e := range entries {
-			entryMap := e.(map[string]any)
-			for _, h := range entryMap["hooks"].([]any) {
-				if common.IsManagedHook(h, hookCommandMarker) {
-					marked++
-				}
+		for _, cmd := range collectCommandsForTest(entries) {
+			if strings.Contains(cmd, hookCommandMarker) {
+				marked++
 			}
 		}
 		if marked != 1 {
@@ -209,7 +212,7 @@ func TestUninstall_RemovesOnlyManagedHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("Install() error = %v", err)
 	}
 	if err := Uninstall(path); err != nil {
@@ -245,7 +248,7 @@ func TestUninstall_LeavesFeaturesHooksFlag(t *testing.T) {
 	path := filepath.Join(dir, "hooks.json")
 	tomlPath := filepath.Join(dir, "config.toml")
 
-	if err := Install(path, "/tmp/agent-notify"); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatalf("Install() error = %v", err)
 	}
 	// Install 会写入 features.hooks=true
@@ -332,8 +335,8 @@ func containsSubstring(haystack []string, needle string) bool {
 }
 
 // TestInstallRefusesNonArrayHookValue 是 issue #39 第 6 项的回归测试。
-// 旧实现里 common.ToAnySlice 对非数组返回 nil,Install 据此认为「这个事件下
-// 什么都没有」而整个替换掉——用户手写成对象形式的 hook 定义无声消失。
+// 旧实现把非数组事件当成「这个事件下什么都没有」而整个替换掉——
+// 用户手写成对象形式的 hook 定义因此无声消失。
 func TestInstallRefusesNonArrayHookValue(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hooks.json")
@@ -342,7 +345,7 @@ func TestInstallRefusesNonArrayHookValue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := Install(path, "/tmp/agent-notify")
+	err := Install(path, "/tmp/agent-notify", hookinstall.Options{})
 	if err == nil {
 		t.Fatal("Install 应当拒绝写入,而不是替换掉用户的定义")
 	}
@@ -385,20 +388,20 @@ func TestUninstallKeepsNonArrayHookValue(t *testing.T) {
 }
 
 // 回合开始事件只在转发给 magpie 插件时订阅；关掉转发后重装要摘掉它。
-func TestInstallWithOptionsSubscribesAndRetiresTurnEvent(t *testing.T) {
+func TestInstallSubscribesAndRetiresTurnEvent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
-	if err := InstallWithOptions(path, "/tmp/agent-notify", common.InstallOptions{TurnEvents: true}); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{TurnEvents: true}); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), `"UserPromptSubmit"`) || strings.Count(string(data), "handle-codex-hook") != len(managedEvents)+1 {
+	if !strings.Contains(string(data), `"UserPromptSubmit"`) || strings.Count(string(data), "handle-codex-hook") != len(hookSpec.ManagedEvents)+1 {
 		t.Fatalf("turn event not subscribed: %s", data)
 	}
-	if err := InstallWithOptions(path, "/tmp/agent-notify", common.InstallOptions{}); err != nil {
+	if err := Install(path, "/tmp/agent-notify", hookinstall.Options{}); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(path)
-	if strings.Contains(string(data), `"UserPromptSubmit"`) || strings.Count(string(data), "handle-codex-hook") != len(managedEvents) {
+	if strings.Contains(string(data), `"UserPromptSubmit"`) || strings.Count(string(data), "handle-codex-hook") != len(hookSpec.ManagedEvents) {
 		t.Fatalf("turn event not retired: %s", data)
 	}
 }

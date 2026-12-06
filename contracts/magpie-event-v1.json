@@ -1,0 +1,189 @@
+{
+  "protocolVersion": 1,
+  "subscribableEvents": [
+    "permission_required",
+    "input_required",
+    "run_completed",
+    "run_failed",
+    "run_interrupted",
+    "subagent_completed",
+    "tool_failed"
+  ],
+  "defaultSelectedEvents": [
+    "permission_required",
+    "input_required",
+    "run_completed",
+    "run_failed"
+  ],
+  "wireEvents": [
+    "permission_required",
+    "input_required",
+    "run_completed",
+    "run_failed",
+    "run_interrupted",
+    "subagent_completed",
+    "tool_failed",
+    "turn_started",
+    "test"
+  ],
+  "timedEvents": [
+    "run_completed",
+    "run_failed",
+    "run_interrupted",
+    "subagent_completed"
+  ],
+  "turnEndEvents": [
+    "run_completed",
+    "run_failed"
+  ],
+  "hookReportsFailureAgents": [
+    "claude",
+    "omo"
+  ],
+  "validCases": [
+    {
+      "name": "claude run_completed from WSL with trimmed detail and model",
+      "input": {
+        "agent": "claude_code",
+        "event": "run_completed",
+        "session": "sess-1",
+        "cwd": "/home/u/proj",
+        "origin": "wsl:Ubuntu-24.04",
+        "detail": "  改好了  ",
+        "model": "claude-opus"
+      },
+      "wire": {
+        "v": 1,
+        "agent": "claude",
+        "event": "run_completed",
+        "session": "sess-1",
+        "cwd": "/home/u/proj",
+        "origin": "wsl:Ubuntu-24.04",
+        "text": "改好了",
+        "model": "claude-opus"
+      },
+      "expectedParsed": {
+        "source": "hook",
+        "agent": "claude",
+        "kind": "run_completed",
+        "session": "sess-1",
+        "cwd": "/home/u/proj",
+        "origin": "wsl:Ubuntu-24.04",
+        "model": "claude-opus",
+        "tool": "",
+        "text": "改好了"
+      }
+    },
+    {
+      "name": "codex permission_required from Windows with tool",
+      "input": {
+        "agent": "codex",
+        "event": "permission_required",
+        "session": "sess-2",
+        "cwd": "C:\\work\\demo",
+        "origin": "windows",
+        "tool": "Bash"
+      },
+      "wire": {
+        "v": 1,
+        "agent": "codex",
+        "event": "permission_required",
+        "session": "sess-2",
+        "cwd": "C:\\work\\demo",
+        "origin": "windows",
+        "tool": "Bash"
+      },
+      "expectedParsed": {
+        "source": "hook",
+        "agent": "codex",
+        "kind": "permission_required",
+        "session": "sess-2",
+        "cwd": "C:\\work\\demo",
+        "origin": "windows",
+        "model": "",
+        "tool": "Bash",
+        "text": ""
+      }
+    },
+    {
+      "name": "omo legacy alias turn_started without optional text",
+      "input": {
+        "agent": "opencode",
+        "event": "turn_started",
+        "session": "sess-3",
+        "cwd": "/work/app",
+        "origin": "linux"
+      },
+      "wire": {
+        "v": 1,
+        "agent": "omo",
+        "event": "turn_started",
+        "session": "sess-3",
+        "cwd": "/work/app",
+        "origin": "linux"
+      },
+      "expectedParsed": {
+        "source": "hook",
+        "agent": "omo",
+        "kind": "turn_started",
+        "session": "sess-3",
+        "cwd": "/work/app",
+        "origin": "linux",
+        "model": "",
+        "tool": "",
+        "text": ""
+      }
+    },
+    {
+      "name": "test event with empty optional fields",
+      "input": {
+        "agent": "claude",
+        "event": "test",
+        "cwd": "/work/demo",
+        "origin": "wsl",
+        "detail": "这是一条测试通知。"
+      },
+      "wire": {
+        "v": 1,
+        "agent": "claude",
+        "event": "test",
+        "cwd": "/work/demo",
+        "origin": "wsl",
+        "text": "这是一条测试通知。"
+      },
+      "expectedParsed": {
+        "source": "hook",
+        "agent": "claude",
+        "kind": "test",
+        "session": "",
+        "cwd": "/work/demo",
+        "origin": "wsl",
+        "model": "",
+        "tool": "",
+        "text": "这是一条测试通知。"
+      }
+    }
+  ],
+  "invalidCases": [
+    {
+      "name": "wrong protocol version",
+      "wire": { "v": 2, "agent": "claude", "event": "run_completed" }
+    },
+    {
+      "name": "unknown event kind",
+      "wire": { "v": 1, "agent": "claude", "event": "unknown_event" }
+    },
+    {
+      "name": "legacy session_start rejected on wire",
+      "wire": { "v": 1, "agent": "claude", "event": "session_start" }
+    },
+    {
+      "name": "missing agent for non-test event",
+      "wire": { "v": 1, "event": "run_completed" }
+    },
+    {
+      "name": "non-object array payload",
+      "wire": []
+    }
+  ]
+}

@@ -39,20 +39,20 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 	case "SessionStart":
 		// 兼容旧版 SessionStart 事件；Dispatch 会忽略它，不产生通知。
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "session_start",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "session_start"),
+			Title:     notify.FormatTitle("claude", "session_start"),
 			Body:      notify.DefaultBody("session_start"),
 		}, nil
 	case "PermissionRequest":
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "permission_required",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "permission_required"),
+			Title:     notify.FormatTitle("claude", "permission_required"),
 			Body:      fmt.Sprintf("工具: %s\n操作需要您的授权许可", p.ToolName),
 			Tool:      p.ToolName,
 		}, nil
@@ -61,11 +61,11 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 			// Extract a cleaner hint from the message
 			hint := extractInputHint(p.Message)
 			return notify.Message{
-				Agent:     "claude_code",
+				Agent:     "claude",
 				Event:     "input_required",
 				SessionID: p.SessionID,
 				Workspace: p.CWD,
-				Title:     notify.FormatTitle("claude_code", "input_required"),
+				Title:     notify.FormatTitle("claude", "input_required"),
 				Body:      fmt.Sprintf("提示: %s", hint),
 				Detail:    hint,
 			}, nil
@@ -78,18 +78,18 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 		// 用户提交了新的提问：回合开始。只在「转发给 magpie 插件」时订阅，
 		// 用来让插件计算回合用时；提问内容不外传。
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "turn_started",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
 		}, nil
 	case "Stop":
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "run_completed",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "run_completed"),
+			Title:     notify.FormatTitle("claude", "run_completed"),
 			Body:      notify.DefaultBody("run_completed"),
 			Detail:    strings.TrimSpace(p.LastAssistantMessage),
 		}, nil
@@ -107,11 +107,11 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 			}
 		}
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "run_failed",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "run_failed"),
+			Title:     notify.FormatTitle("claude", "run_failed"),
 			Body:      body,
 			Detail:    detail,
 		}, nil
@@ -121,11 +121,11 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 			body = hint
 		}
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "subagent_completed",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "subagent_completed"),
+			Title:     notify.FormatTitle("claude", "subagent_completed"),
 			Body:      body,
 			Detail:    strings.TrimSpace(p.LastAssistantMessage),
 		}, nil
@@ -137,11 +137,11 @@ func ParseMessage(stdin io.Reader) (notify.Message, error) {
 			errMsg = extractErrorMessage(common.LenientObject(p.ToolResponse))
 		}
 		return notify.Message{
-			Agent:     "claude_code",
+			Agent:     "claude",
 			Event:     "tool_failed",
 			SessionID: p.SessionID,
 			Workspace: p.CWD,
-			Title:     notify.FormatTitle("claude_code", "tool_failed"),
+			Title:     notify.FormatTitle("claude", "tool_failed"),
 			Body:      fmt.Sprintf("工具: %s\n错误: %s", p.ToolName, errMsg),
 			Tool:      p.ToolName,
 			Detail:    errMsg,

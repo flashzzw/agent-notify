@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/flashzzw/agent-notify/internal/config"
 )
 
 // WechatWorkSender sends notifications via WeChat Work (企业微信) group bot webhook.
@@ -23,7 +25,7 @@ type WechatWorkSender struct {
 func NewWechatWorkSender(webhookURL string) *WechatWorkSender {
 	return &WechatWorkSender{
 		webhookURL: webhookURL,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{},
 	}
 }
 
@@ -33,6 +35,11 @@ func (s *WechatWorkSender) Name() string { return "wechat-work" }
 func (s *WechatWorkSender) Send(ctx context.Context, msg Message) error {
 	if s.webhookURL == "" {
 		return fmt.Errorf("wechat-work: webhook_url is empty")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 	}
 
 	content := s.buildText(msg)
@@ -88,10 +95,10 @@ func (s *WechatWorkSender) Send(ctx context.Context, msg Message) error {
 // metadata within WeCom's 2048-byte UTF-8 text limit.
 func (s *WechatWorkSender) buildText(msg Message) string {
 	title := msg.Title
-	if title == FormatTitle(msg.Agent, msg.Event) {
+	if !msg.CustomTitle && title == FormatTitle(msg.Agent, msg.Event) {
 		title = appDisplayName(msg.Agent) + " · " + eventDisplayName(msg.Event)
 	}
-	prefix := eventEmoji(msg.Event) + " " + truncateWechatText(title, 240) + "\n消息内容：\n"
+	prefix := config.EventEmoji(msg.Event) + " " + truncateWechatText(title, 240) + "\n消息内容：\n"
 	metadata := []string{"时间：" + time.Now().Format("2006-01-02 15:04:05")}
 	if workspace := strings.TrimSpace(msg.Workspace); workspace != "" {
 		project := path.Base(strings.ReplaceAll(workspace, `\`, "/"))
@@ -116,25 +123,4 @@ func truncateWechatText(text string, maxBytes int) string {
 		end--
 	}
 	return text[:end] + "…"
-}
-
-func eventEmoji(event string) string {
-	switch event {
-	case "permission_required":
-		return "🔐"
-	case "input_required":
-		return "⌨️"
-	case "run_completed":
-		return "✅"
-	case "run_failed":
-		return "❌"
-	case "run_interrupted":
-		return "🛑"
-	case "subagent_completed":
-		return "🤖"
-	case "tool_failed":
-		return "⚠️"
-	default:
-		return "🔔"
-	}
 }
