@@ -727,6 +727,18 @@ test("host-options 从 plugins.json 读选项：精准匹配包名/路径、同�
     expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4001 })
     write([{ spec: "agent-notify-magpie@latest", options: { port: 4000 } }], 4200)
     expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4000 })
+    // GitHub 仓库 spec 匹配（github:owner/repo、带分支/tag、https/git+https URL），拒绝同前缀其他仓库
+    write([{ spec: "github:flashzzw/agent-notify-other", options: { port: 9999 } }], 4300)
+    expect(await storedOptions(dir, "/somewhere/else")).toBeUndefined()
+    write([{ spec: "github:flashzzw/agent-notify", options: { port: 4002 } }], 4400)
+    expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4002 })
+    write([{ spec: "github:FlashZZW/agent-notify#main", options: { port: 4003 } }], 4500)
+    expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4003 })
+    write([{ spec: "https://github.com/flashzzw/agent-notify.git#v0.1.0", options: { port: 4004 } }], 4600)
+    expect(await storedOptions(dir, "/somewhere/else")).toEqual({ port: 4004 })
+    // 按仓库根目录本地加载时，self 位于 magpie-plugin/ 子目录，仍需匹配仓库根路径
+    write([{ spec: "/opt/plugins/agent-notify", options: { lang: "en", minSeconds: 3 } }], 4700)
+    expect(await storedOptions(dir, "/opt/plugins/agent-notify/magpie-plugin/")).toEqual({ lang: "en", minSeconds: 3 })
     // 没设过选项，或列表里没有本插件
     write([{ spec: "agent-notify-magpie@latest" }, { spec: "other", options: { x: 1 } }], 5000)
     expect(await storedOptions(dir, "/somewhere/else")).toBeUndefined()
@@ -1222,4 +1234,23 @@ test("插件图标是随包发布的 Material Icons 铃铛：页签和插件列�
   expect(svg.toString("utf8")).not.toMatch(/<script|\son[a-z]+=|href=|url\(|<image|<foreignObject/i)
   // 插件列表里的图标：内嵌同一份图，不给 https 地址，magpie 不用去下载
   expect(pkg.magpie.icon).toBe(`data:image/svg+xml;base64,${svg.toString("base64")}`)
+})
+
+test("仓库根 package.json 与 magpie-plugin/package.json 保持一致以支持 GitHub 直接安装", () => {
+  const sub = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  const root = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+  expect(root.name).toBe(sub.name)
+  expect(root.version).toBe(sub.version)
+  expect(root.type).toBe("module")
+  expect(root.main).toBe("./magpie-plugin/index.mjs")
+  expect(root.files).toEqual(sub.files.map((f) => `magpie-plugin/${f}`))
+  expect(root.magpie.hooks).toBe("./magpie-plugin/notify.hooks.mjs")
+  expect(root.magpie.icon).toBe(sub.magpie.icon)
+  expect(root.magpie.page).toEqual({
+    ...sub.magpie.page,
+    file: `magpie-plugin/${sub.magpie.page.file}`,
+    icon: `magpie-plugin/${sub.magpie.page.icon}`,
+  })
+  expect(root.magpie.options).toEqual(sub.magpie.options)
+  expect(root.magpie.permissions).toEqual(sub.magpie.permissions)
 })

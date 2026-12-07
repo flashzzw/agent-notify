@@ -11,15 +11,30 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 export const PACKAGE = "agent-notify-magpie"
+export const REPO_SLUG = "flashzzw/agent-notify"
 const SELF = fileURLToPath(new URL(".", import.meta.url))
+const SUBDIR_SUFFIX = "/magpie-plugin"
+const REPO_SPEC_RE = new RegExp(
+  `^(?:github:|(?:git\\+)?https?://github\\.com/)${REPO_SLUG}(?:\\.git)?/?(?:#[^\\s]+)?$`,
+  "i",
+)
 
 const norm = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\/+/, "").toLowerCase()
+
+function repoRootOf(selfNorm) {
+  return selfNorm.endsWith(SUBDIR_SUFFIX) ? selfNorm.slice(0, -SUBDIR_SUFFIX.length) : ""
+}
 
 function matchesSpec(spec, selfNorm) {
   const raw = String(spec ?? "").trim()
   if (!raw) return false
   if (raw === PACKAGE || raw.startsWith(`${PACKAGE}@`)) return true
-  return Boolean(selfNorm) && norm(raw) === selfNorm
+  if (REPO_SPEC_RE.test(raw)) return true
+  if (!selfNorm) return false
+  const specNorm = norm(raw)
+  if (specNorm === selfNorm) return true
+  const rootNorm = repoRootOf(selfNorm)
+  return Boolean(rootNorm) && specNorm === rootNorm
 }
 
 export const magpieConfigDir = (env = process.env, home = homedir()) =>

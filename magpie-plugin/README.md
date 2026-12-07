@@ -13,9 +13,13 @@ Agent 的回合完成、失败、等待授权或等待输入时，发一条 Wind
 
 ## 安装
 
-本地原位加载，不发布到 npm 或社区市场。需要 magpie 0.1.3443 或更新版本。
+支持从 GitHub 仓库直接安装，或本地原位加载；需要 magpie 0.1.3443 或更新版本。
 
 ```bash
+# 从 GitHub 仓库安装
+magpie plugin add github:flashzzw/agent-notify
+
+# 或本地原位加载（开发调试用）
 magpie plugin add ./magpie-plugin
 ```
 
