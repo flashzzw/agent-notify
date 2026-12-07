@@ -6,17 +6,20 @@ import (
 	"strings"
 
 	"github.com/flashzzw/agent-notify/internal/common"
+	"github.com/flashzzw/agent-notify/internal/config"
 )
 
 const (
 	defaultToastDuration          = "long"
 	defaultToastExpirationSeconds = 300
 	defaultToastAudioSrc          = "ms-winsoundevent:Notification.Default"
+	testToastExpirationSeconds    = 60
+	accountToastExpirationSeconds = 1800
 )
 
 // ToastPolicy 描述单条 Windows Toast 的展示与过期策略。
-// 当前所有事件保持等价默认值（长驻、5 分钟过期、系统默认音）；
-// 后续 0.2.x 可直接在此按事件细化过期时长或 Win11 urgent scenario，无需修改传输脚本。
+// 过期时长按事件语义区分（强交互与失败事件留存更久，完成/中断/测试事件更短）；
+// Win11 urgent scenario 默认关闭（opt-in），仅对高优阻塞/失败事件生效并在 Win10 上由 toast.ps1 自动降级。
 type ToastPolicy struct {
 	Duration          string
 	Scenario          string
@@ -24,17 +27,49 @@ type ToastPolicy struct {
 	AudioSrc          string
 }
 
-// ToastPolicyForEvent 返回指定事件对应的默认 Toast 策略。
-func ToastPolicyForEvent(_ string) ToastPolicy {
+// IsToastUrgentEvent 报告指定事件是否允许在开启 opt-in urgent 时附加 scenario="urgent"。
+func IsToastUrgentEvent(event string) bool {
+	if event == "account" {
+		return true
+	}
+	if spec, ok := config.LookupEvent(event); ok {
+		return spec.ToastUrgentEligible
+	}
+	return false
+}
+
+// ToastPolicyForEvent 返回指定事件对应的默认 Toast 策略（不含 opt-in urgent）。
+func ToastPolicyForEvent(event string) ToastPolicy {
+	return ToastPolicyForEventWithUrgent(event, false)
+}
+
+// ToastPolicyForEventWithUrgent 返回指定事件在给定 urgent 开关下的 Toast 策略。
+func ToastPolicyForEventWithUrgent(event string, urgent bool) ToastPolicy {
+	expire := defaultToastExpirationSeconds
+	switch event {
+	case "test":
+		expire = testToastExpirationSeconds
+	case "account":
+		expire = accountToastExpirationSeconds
+	default:
+		if spec, ok := config.LookupEvent(event); ok && spec.ToastExpirationSeconds > 0 {
+			expire = spec.ToastExpirationSeconds
+		}
+	}
+	scenario := ""
+	if urgent && IsToastUrgentEvent(event) {
+		scenario = "urgent"
+	}
 	return ToastPolicy{
 		Duration:          defaultToastDuration,
-		ExpirationSeconds: defaultToastExpirationSeconds,
+		Scenario:          scenario,
+		ExpirationSeconds: expire,
 		AudioSrc:          defaultToastAudioSrc,
 	}
 }
 
-func normalizeToastPolicy(event string, override *ToastPolicy) ToastPolicy {
-	p := ToastPolicyForEvent(event)
+func normalizeToastPolicy(event string, urgent bool, override *ToastPolicy) ToastPolicy {
+	p := ToastPolicyForEventWithUrgent(event, urgent)
 	if override == nil {
 		return p
 	}
@@ -62,6 +97,7 @@ type ToastInput struct {
 	Title       string
 	Body        string
 	Attribution string
+	Urgent      bool
 	Policy      *ToastPolicy
 }
 
@@ -79,7 +115,7 @@ type ToastRequest struct {
 // 正文只有文字：Agent 图标只作为通知身份小图标（注册表 IconUri）显示在顶部来源名旁。
 func BuildToastRequest(in ToastInput) ToastRequest {
 	identity := identityForAgent(in.Agent)
-	policy := normalizeToastPolicy(in.Event, in.Policy)
+	policy := normalizeToastPolicy(in.Event, in.Urgent, in.Policy)
 
 	var payload bytes.Buffer
 	payload.WriteString(`<toast duration="`)

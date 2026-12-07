@@ -1,7 +1,7 @@
 {
   "name": "agent-notify-magpie",
-  "version": "0.1.0",
-  "description": "Agent Notify 的 magpie 插件：Agent 回合完成、失败、等待授权或等待输入时，发 Windows 系统通知和企业微信纯文本消息；WSL 与 Windows 两侧的 CLI 共用一份配置",
+  "version": "0.2.0",
+  "description": "Agent Notify 的 magpie 插件：Agent 回合完成、失败、等待授权或等待输入时，发送 Windows 系统通知及企业微信、ntfy、Bark、Gotify、Server酱、Slack、自定义 Webhook 通知；WSL 与 Windows 两侧的 CLI 共用一份配置",
   "type": "module",
   "main": "./magpie-plugin/index.mjs",
   "files": [
@@ -28,7 +28,7 @@
     "magpie-plugin/LICENSE.magpie-community",
     "magpie-plugin/LICENSE.material-icons"
   ],
-  "keywords": ["magpie", "magpie-gateway", "magpie-hooks", "notification", "wecom", "windows-toast", "claude-code", "codex"],
+  "keywords": ["magpie", "magpie-gateway", "magpie-hooks", "notification", "wecom", "ntfy", "bark", "gotify", "serverchan", "slack", "webhook", "windows-toast", "claude-code", "codex"],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -55,8 +55,14 @@
       "port": 3497,
       "lang": "zh",
       "channels": {
-        "toast": { "enabled": true },
-        "wecom": { "enabled": false, "webhook": "" }
+        "toast": { "enabled": true, "urgent": false },
+        "wecom": { "enabled": false, "webhook": "" },
+        "ntfy": { "enabled": false, "topic": "", "server": "", "token": "", "priority": "auto" },
+        "bark": { "enabled": false, "key": "", "server": "", "group": "", "sound": "" },
+        "gotify": { "enabled": false, "server": "", "token": "", "priority": 5 },
+        "serverchan": { "enabled": false, "key": "" },
+        "slack": { "enabled": false, "webhook": "" },
+        "webhook": { "enabled": false, "url": "", "headerName": "", "headerValue": "" }
       },
       "events": ["permission_required", "input_required", "run_completed", "run_failed"],
       "agents": [],

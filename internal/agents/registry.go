@@ -8,13 +8,17 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/flashzzw/agent-notify/internal/antigravityhooks"
 	"github.com/flashzzw/agent-notify/internal/claudehooks"
 	"github.com/flashzzw/agent-notify/internal/codexhooks"
 	"github.com/flashzzw/agent-notify/internal/common"
 	"github.com/flashzzw/agent-notify/internal/config"
+	"github.com/flashzzw/agent-notify/internal/droidhooks"
+	"github.com/flashzzw/agent-notify/internal/grokhooks"
 	"github.com/flashzzw/agent-notify/internal/hookinstall"
 	"github.com/flashzzw/agent-notify/internal/notify"
 	"github.com/flashzzw/agent-notify/internal/senpihooks"
+	"github.com/flashzzw/agent-notify/internal/zcodehooks"
 )
 
 // Agent 把单个 Agent 的静态元数据与运行时 hook 接入操作绑定到同一对象。
@@ -25,6 +29,7 @@ type Agent struct {
 	uninstall       func(settingsPath string) error
 	isHookInstalled func(settingsPath string) (bool, error)
 	parseHook       func(io.Reader) (notify.Message, error)
+	hookReply       func(raw []byte) string
 }
 
 func (a *Agent) ID() string   { return a.Spec.ID }
@@ -50,12 +55,26 @@ func (a *Agent) ParseHook(r io.Reader) (notify.Message, error) {
 	return a.parseHook(r)
 }
 
+// HasHookReply 指示该 Agent 的 hook 协议是否要求向 stdout 输出 JSON 响应（例如 Antigravity）。
+func (a *Agent) HasHookReply() bool {
+	return a.hookReply != nil
+}
+
+// HookReply 返回需要写回 stdout 的 JSON 响应；无需 stdout 响应的 Agent 返回空串。
+func (a *Agent) HookReply(raw []byte) string {
+	if a.hookReply == nil {
+		return ""
+	}
+	return a.hookReply(raw)
+}
+
 type driver struct {
 	settingsPath    func(scope string) (string, error)
 	install         func(settingsPath, binaryPath string, opts hookinstall.Options) error
 	uninstall       func(settingsPath string) error
 	isHookInstalled func(settingsPath string) (bool, error)
 	parseHook       func(io.Reader) (notify.Message, error)
+	hookReply       func(raw []byte) string
 }
 
 var drivers = map[string]driver{
@@ -87,6 +106,44 @@ var drivers = map[string]driver{
 		isHookInstalled: senpihooks.IsInstalled,
 		parseHook:       senpihooks.ParseMessage,
 	},
+	"zcode": {
+		settingsPath: func(scope string) (string, error) {
+			return scopedSettingsPath(scope, "ZCODE_CONFIG_DIR", filepath.Join(".zcode", "cli"), "config.json")
+		},
+		install:         zcodehooks.Install,
+		uninstall:       zcodehooks.Uninstall,
+		isHookInstalled: zcodehooks.IsInstalled,
+		parseHook:       zcodehooks.ParseMessage,
+	},
+	"grok": {
+		// Grok 从 ~/.grok/hooks/*.json 或 .grok/hooks/*.json 加载全部 JSON hook 文件。
+		settingsPath: func(scope string) (string, error) {
+			return scopedSettingsPath(scope, "GROK_CONFIG_DIR", ".grok", filepath.Join("hooks", "agent-notify.json"))
+		},
+		install:         grokhooks.Install,
+		uninstall:       grokhooks.Uninstall,
+		isHookInstalled: grokhooks.IsInstalled,
+		parseHook:       grokhooks.ParseMessage,
+	},
+	"droid": {
+		// Factory Droid 从 ~/.factory/hooks.json（user）或 .factory/hooks.json（project）读取根级事件映射。
+		settingsPath: func(scope string) (string, error) {
+			return scopedSettingsPath(scope, "FACTORY_HOME", ".factory", "hooks.json")
+		},
+		install:         droidhooks.Install,
+		uninstall:       droidhooks.Uninstall,
+		isHookInstalled: droidhooks.IsInstalled,
+		parseHook:       droidhooks.ParseMessage,
+	},
+	"antigravity": {
+		// Google Antigravity App / CLI / IDE 共享全局 ~/.gemini/config/hooks.json，项目级位于 .agents/hooks.json。
+		settingsPath:    antigravitySettingsPath,
+		install:         antigravityhooks.Install,
+		uninstall:       antigravityhooks.Uninstall,
+		isHookInstalled: antigravityhooks.IsInstalled,
+		parseHook:       antigravityhooks.ParseMessage,
+		hookReply:       antigravityhooks.HookReply,
+	},
 }
 
 var (
@@ -110,6 +167,7 @@ func init() {
 			uninstall:       d.uninstall,
 			isHookInstalled: d.isHookInstalled,
 			parseHook:       d.parseHook,
+			hookReply:       d.hookReply,
 		}
 		orderedAgents = append(orderedAgents, ag)
 		agentsByID[spec.ID] = ag
@@ -170,6 +228,24 @@ func senpiSettingsPath(scope string) (string, error) {
 		return filepath.Join(senpiHome(), "extensions", "agent-notify.ts"), nil
 	case "project":
 		return filepath.Join(".senpi", "extensions", "agent-notify.ts"), nil
+	default:
+		return "", fmt.Errorf("unsupported scope: %s", scope)
+	}
+}
+
+func antigravitySettingsPath(scope string) (string, error) {
+	switch scope {
+	case "user":
+		if dir := os.Getenv("ANTIGRAVITY_CONFIG_DIR"); dir != "" {
+			return filepath.Join(dir, "hooks.json"), nil
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
+	case "project":
+		return filepath.Join(".agents", "hooks.json"), nil
 	default:
 		return "", fmt.Errorf("unsupported scope: %s", scope)
 	}

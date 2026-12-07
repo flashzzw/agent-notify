@@ -254,16 +254,61 @@ test("Toast：文本进 XML 时转义，正文只有文字不放图片，底部�
   expect(r.XML).toContain("&lt;script&gt;1 &amp; 2&lt;/script&gt;")
   expect(r.XML).not.toContain("\u0001")
   expect(r.XML).toContain('<text placement="attribution">a&amp;b · WSL · Ubuntu-24.04</text>')
+  for (const [input, appID, displayName, titlePrefix] of [
+    ["zcode", "AgentNotify.Desktop.ZCode", "ZCode Notify", "ZCode "],
+    ["grok", "AgentNotify.Desktop.Grok", "Grok Notify", "Grok "],
+    ["droid", "AgentNotify.Desktop.Droid", "Droid Notify", "Droid "],
+    ["antigravity", "AgentNotify.Desktop.Antigravity", "Antigravity Notify", "Antigravity "],
+    ["agy", "AgentNotify.Desktop.Antigravity", "Antigravity Notify", "Antigravity "],
+  ]) {
+    const req = toastRequest(build({ agent: input, kind: "run_completed", cwd: "/w/demo" }, options({})))
+    expect(req.AppID).toBe(appID)
+    expect(req.DisplayName).toBe(displayName)
+    expect(req.IconFile).toMatch(/^[0-9a-f]{64}\.png$/)
+    expect(req.Icon.length).toBeGreaterThan(0)
+    expect(req.XML).toContain(`<text>${titlePrefix}完成 · demo</text>`)
+  }
+  const directAgy = toastRequest({ agent: "agy", kind: "run_completed", title: "Antigravity 完成", body: "done" })
+  expect(directAgy.AppID).toBe("AgentNotify.Desktop.Antigravity")
+  expect(directAgy.DisplayName).toBe("Antigravity Notify")
+  expect(directAgy.Icon.length).toBeGreaterThan(0)
   expect(toastRequest(build({ agent: "gemini", kind: "test" }, options({}))).AppID).toBe("AgentNotify.Desktop")
 })
 
-test("Toast：策略模型支持自定义 scenario 与过期时长，空 attribution 省略且与 Go 端共享脚本/图标/身份契约", () => {
+test("Toast：按事件过期时间与 Win11 urgent opt-in 策略，空 attribution 省略且与 Go 端共享脚本/图标/事件契约", () => {
   expect(toastPolicyForEvent("permission_required")).toEqual({
+    duration: "long",
+    scenario: "",
+    expirationSeconds: 1800,
+    audioSrc: "ms-winsoundevent:Notification.Default",
+  })
+  expect(toastPolicyForEvent("permission_required", { urgent: true })).toEqual({
+    duration: "long",
+    scenario: "urgent",
+    expirationSeconds: 1800,
+    audioSrc: "ms-winsoundevent:Notification.Default",
+  })
+  expect(toastPolicyForEvent("run_completed", { urgent: true })).toEqual({
     duration: "long",
     scenario: "",
     expirationSeconds: 300,
     audioSrc: "ms-winsoundevent:Notification.Default",
   })
+  expect(toastPolicyForEvent("run_failed", { urgent: true }).scenario).toBe("urgent")
+  expect(toastPolicyForEvent("run_failed").expirationSeconds).toBe(900)
+  expect(toastPolicyForEvent("input_required", { urgent: true }).scenario).toBe("urgent")
+  expect(toastPolicyForEvent("account", { urgent: true })).toMatchObject({ scenario: "urgent", expirationSeconds: 1800 })
+  expect(toastPolicyForEvent("test", { urgent: true })).toMatchObject({ scenario: "", expirationSeconds: 60 })
+  expect(toastPolicyForEvent("run_interrupted").expirationSeconds).toBe(120)
+  expect(toastPolicyForEvent("subagent_completed").expirationSeconds).toBe(180)
+  expect(toastPolicyForEvent("tool_failed").expirationSeconds).toBe(600)
+
+  const urgentReq = toastRequest(build({ agent: "claude", kind: "permission_required", cwd: "/w/demo", tool: "Bash" }, options({})), { urgent: true })
+  expect(urgentReq.ExpirationSeconds).toBe(1800)
+  expect(urgentReq.XML).toContain('<toast duration="long" scenario="urgent">')
+  const normalReq = toastRequest(build({ agent: "claude", kind: "run_completed", cwd: "/w/demo" }, options({})), { urgent: true })
+  expect(normalReq.ExpirationSeconds).toBe(300)
+  expect(normalReq.XML).not.toContain('scenario="urgent"')
 
   const custom = buildToastRequest({
     agent: "claude",
@@ -307,18 +352,33 @@ test("Toast：策略模型支持自定义 scenario 与过期时长，空 attribu
     expect(req.DisplayName).toBe(name)
     expect(req.IconFile).toMatch(/^[0-9a-f]{64}\.png$/)
   }
+
+  // 校验 Go 静态目录 internal/config/events.go 中每个可订阅事件的过期秒数与 urgent 标记均与插件端完全对齐
+  const eventsGo = readFileSync(new URL("../../internal/config/events.go", import.meta.url), "utf8")
+  const eventMatches = [...eventsGo.matchAll(/ID:\s*"([^"]+)"[\s\S]*?ToastExpirationSeconds:\s*(\d+)/g)]
+  expect(eventMatches.length).toBeGreaterThanOrEqual(7)
+  for (const [, id, expStr] of eventMatches) {
+    if (id === "turn_started" || id === "session_start") continue
+    const blockMatch = eventsGo.match(new RegExp(`ID:\\s*"${id}"[\\s\\S]*?\\},`))
+    const goUrgent = blockMatch ? /ToastUrgentEligible:\s*true/.test(blockMatch[0]) : false
+    const jsPolicy = toastPolicyForEvent(id, { urgent: true })
+    expect(jsPolicy.expirationSeconds).toBe(Number(expStr))
+    expect(jsPolicy.scenario).toBe(goUrgent ? "urgent" : "")
+  }
 })
 
-test("Toast：请求以 Base64 走 stdin，命令行里只有固定脚本", async () => {
+test("Toast：请求以 Base64 走 stdin，命令行里只有固定脚本且透传 urgent 开关", async () => {
   setChannel("toast")
   const runs = []
   setRunner(async (file, args, input) => { runs.push({ file, args, input }); return { ok: true } })
   const m = build({ agent: "claude", kind: "permission_required", cwd: "/w/demo", tool: "Bash; rm -rf /" }, options({}))
-  const r = await send("toast", {}, m)
+  const r = await send("toast", { urgent: true }, m)
   if (!runs.length) { expect(r.ok).toBe(false); return } // 这台机器上没有 PowerShell
   expect(r).toEqual({ ok: true })
   expect(runs[0].args.join(" ")).not.toContain("rm -rf")
   const decoded = JSON.parse(Buffer.from(runs[0].input, "base64").toString("utf8"))
+  expect(decoded.ExpirationSeconds).toBe(1800)
+  expect(decoded.XML).toContain('scenario="urgent"')
   expect(decoded.XML).toContain("工具：Bash; rm -rf /")
 })
 
@@ -493,6 +553,32 @@ test("hook 不报失败的 Agent（Codex）：网关判定的失败照发，完�
   failed(k)
   await wait(61_000)
   expect(sent).toHaveLength(2)
+
+  // Grok 与 Antigravity 的 hook 会报 run_failed：网关不再重复发失败
+  for (const [ag, sess] of [["grok", "gr-1"], ["agy", "ag-1"]]) {
+    emit(hook("run_completed", { agent: ag, session: sess }), both)
+    await settled()
+    const before = sent.length
+    const g = gctx({ agent: ag, session: sess })
+    onRequest(ask, g)
+    minutes(1)
+    failed(g)
+    await wait(61_000)
+    expect(sent).toHaveLength(before)
+  }
+
+  // ZCode 与 Droid 的 hook 不报回合级失败：网关判定的失败仍照发
+  for (const [ag, sess, label] of [["zcode", "zc-1", "ZCode"], ["droid", "dr-1", "Droid"]]) {
+    emit(hook("turn_started", { agent: ag, session: sess }), both)
+    const before = sent.length
+    const g = gctx({ agent: ag, session: sess })
+    onRequest(ask, g)
+    minutes(1)
+    failed(g)
+    await wait(61_000)
+    expect(sent).toHaveLength(before + 2)
+    expect(sent[before].m.title).toBe(`${label} 失败 · demo`)
+  }
 })
 
 test("用户中断（hook 报了 run_interrupted）之后，网关压着的那次失败不发", async () => {
@@ -590,6 +676,8 @@ test("账号掉登录走同样的渠道与统一通知形状，冷却期内只�
 // ---- 本地服务 ----
 test("上报的事件逐字段校验", () => {
   expect(parseEvent({ v: 1, agent: "Claude", event: "run_completed", origin: "wsl:Ubuntu-24.04", text: "x".repeat(9000) })).toMatchObject({ source: "hook", agent: "claude", kind: "run_completed", origin: "wsl:Ubuntu-24.04" })
+  expect(parseEvent({ v: 1, agent: "AGY", event: "run_completed" })).toMatchObject({ source: "hook", agent: "antigravity", kind: "run_completed" })
+  expect(options({ agents: ["agy", "claude_code", "antigravity"] }).agents).toEqual(["antigravity", "claude"])
   expect(parseEvent({ v: 1, agent: "claude", event: "run_completed", text: "x".repeat(9000) }).text).toHaveLength(8000)
   expect(parseEvent({ v: 1, agent: "claude", event: "run_completed", origin: "<b>evil</b>" }).origin).toBe("")
   expect(parseEvent({ v: 2, agent: "claude", event: "run_completed" })).toBeNull()
@@ -1121,9 +1209,11 @@ async function mountPage(initialOptions, initialTheme = { lang: "zh-CN" }) {
   ctx.globalThis = window
   const schemaSrc = readFileSync(new URL("../page/channels-schema.js", import.meta.url), "utf8")
   const eventSchemaSrc = readFileSync(new URL("../page/events-schema.js", import.meta.url), "utf8")
+  const agentSchemaSrc = readFileSync(new URL("../page/agents-schema.js", import.meta.url), "utf8")
   const appSrc = readFileSync(new URL("../page/app.js", import.meta.url), "utf8")
   vm.runInContext(schemaSrc, ctx, { filename: "channels-schema.js" })
   vm.runInContext(eventSchemaSrc, ctx, { filename: "events-schema.js" })
+  vm.runInContext(agentSchemaSrc, ctx, { filename: "agents-schema.js" })
   vm.runInContext(appSrc, ctx, { filename: "app.js" })
   await new Promise((r) => setTimeout(r, 0))
   return { root, document, savedCalls, setTheme: (th) => themeHandler?.(th) }
@@ -1138,10 +1228,11 @@ test("配置页随包发布，无内联脚本、无网络调用，且共享 sche
   expect(html).toContain('<script src="_magpie/bridge.js"></script>')
   expect(html).toContain('<script src="channels-schema.js"></script>')
   expect(html).toContain('<script src="events-schema.js"></script>')
+  expect(html).toContain('<script src="agents-schema.js"></script>')
   expect(html).toContain('<script src="app.js"></script>')
   expect(html).not.toMatch(/<script(?![^>]*\ssrc=)[^>]*>/)
   expect(html).not.toMatch(/\son[a-z]+=/i)
-  for (const file of ["../page/channels-schema.js", "../page/events-schema.js", "../page/app.js"]) {
+  for (const file of ["../page/channels-schema.js", "../page/events-schema.js", "../page/agents-schema.js", "../page/app.js"]) {
     const js = readFileSync(new URL(file, import.meta.url), "utf8")
     expect(js).not.toMatch(/\bfetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|innerHTML|\beval\(/)
   }
@@ -1164,11 +1255,17 @@ test("配置页由 schema 驱动：关闭折叠/开启展开、实时校验告�
   const hintOf = (node) => node.findAll((n) => n.className === "hint")[0]
   const saveBtn = () => root.findAll((n) => n.tagName === "BUTTON" && n.className === "primary")[0]
 
-  // 初始：toast 开、wecom 关且字段折叠；保存按钮禁用
+  // 初始：toast 开、urgent 关；wecom 关且字段折叠；保存按钮禁用
   expect(switchOf(card("toast")).getAttribute("aria-checked")).toBe("true")
+  expect(inputOf("ch-toast-urgent").getAttribute("aria-checked")).toBe("false")
   expect(switchOf(card("wecom")).getAttribute("aria-checked")).toBe("false")
   expect(bodyOf(card("wecom")).hidden).toBe(true)
   expect(saveBtn().disabled).toBe(true)
+
+  // 开启 toast.urgent 开关
+  inputOf("ch-toast-urgent").dispatch("click")
+  expect(inputOf("ch-toast-urgent").getAttribute("aria-checked")).toBe("true")
+  expect(saveBtn().disabled).toBe(false)
 
   // 打开 wecom：立即展开密码框，提示需填地址（非红字错误），保存按钮可用
   switchOf(card("wecom")).dispatch("click")
@@ -1199,7 +1296,7 @@ test("配置页由 schema 驱动：关闭折叠/开启展开、实时校验告�
     port: 4123,
     cooldownSeconds: 45,
     channels: {
-      toast: { enabled: true },
+      toast: { enabled: true, urgent: true },
       wecom: { enabled: true, webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ok123" },
       legacyCustom: { enabled: true, url: "https://keep.me" },
     },

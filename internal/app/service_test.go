@@ -20,6 +20,10 @@ func isolateEnv(t *testing.T) (home, cfgPath, fakeBin string) {
 		"OMO_CODING_AGENT_DIR",
 		"SENPI_CODING_AGENT_DIR",
 		"SENPI_HOME",
+		"ZCODE_CONFIG_DIR",
+		"GROK_CONFIG_DIR",
+		"FACTORY_HOME",
+		"ANTIGRAVITY_CONFIG_DIR",
 	} {
 		t.Setenv(key, "")
 	}
@@ -45,6 +49,8 @@ func TestConfigureInstallsAndTogglesMagpieTurnEvents(t *testing.T) {
 		{agent: "claude", turnMarker: `"UserPromptSubmit"`, plainMarker: "handle-claude-hook"},
 		{agent: "codex", turnMarker: `"UserPromptSubmit"`, plainMarker: "handle-codex-hook"},
 		{agent: "omo", turnMarker: "const TURN_EVENTS = true;", plainMarker: "agent-notify senpi extension"},
+		{agent: "zcode", turnMarker: `"UserPromptSubmit"`, plainMarker: "handle-zcode-hook"},
+		{agent: "droid", turnMarker: `"UserPromptSubmit"`, plainMarker: "handle-droid-hook"},
 	}
 
 	for _, tc := range cases {

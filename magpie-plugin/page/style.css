@@ -25,12 +25,16 @@ section { margin-bottom: 24px; }
 .chan-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
 .chan-head .title { font-weight: 600; flex: 1; }
 .chan.paused .title, .chan.paused .fields { opacity: .55; }
-.fields { display: grid; grid-template-columns: 110px 1fr; gap: 8px 12px; padding: 10px 12px; align-items: center; }
+.fields { display: grid; grid-template-columns: 148px 1fr; gap: 8px 12px; padding: 10px 12px; align-items: center; }
 .fields label { color: var(--muted); }
+.field-bool { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.field-bool-text { flex: 1 1 auto; min-width: 0; }
+.field-bool-text label { display: block; color: var(--fg); }
+.field-bool-text .sub { display: block; color: var(--muted); font-size: 12px; }
 .warn { color: var(--red); font-size: 12px; }
-input[type=text], input[type=password], input[type=number] { width: 100%; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; color: inherit; }
+input[type=text], input[type=password], input[type=number], select { width: 100%; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; color: inherit; }
 input[type=number] { width: 90px; text-align: right; }
-input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; transition: border-color .15s ease, transform .12s cubic-bezier(.23,1,.32,1); }
 button:active:not(:disabled) { transform: scale(.97); }
 @media (hover: hover) and (pointer: fine) { button:hover:not(:disabled) { border-color: var(--muted); } }

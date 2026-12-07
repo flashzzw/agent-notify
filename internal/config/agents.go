@@ -76,6 +76,60 @@ var agentCatalog = []AgentSpec{
 		PostInstallHint:  "请在 OMO 中运行 /reload 或重启 OMO，加载 Senpi 通知扩展。",
 		DoctorNote:       "OMO 使用 Senpi Extension 接口",
 	},
+	{
+		ID:               "zcode",
+		ConfigKey:        "zcode",
+		DisplayName:      "ZCode",
+		MenuLabel:        "ZCode",
+		DesktopAppSuffix: "ZCode",
+		DesktopName:      "ZCode Notify",
+		// ZCode hooks schema 为 strict（7 个事件），无 Notification / StopFailure / Interrupt；
+		// PostToolUseFailure 映射为 tool_failed（默认不订阅，避免工具重试噪音）。
+		Events:          []string{"permission_required", "run_completed", "tool_failed"},
+		DefaultEvents:   []string{"permission_required", "run_completed"},
+		PostInstallHint: "如 ZCode 正在运行，请重启 ZCode 使 config.json 中的 hooks 生效。",
+	},
+	{
+		ID:               "grok",
+		ConfigKey:        "grok",
+		DisplayName:      "Grok",
+		MenuLabel:        "Grok",
+		DesktopAppSuffix: "Grok",
+		DesktopName:      "Grok Notify",
+		// Grok 通过 StopFailure 报告回合级失败（run_failed），通过 PostToolUseFailure 报告单次工具失败（tool_failed，默认不订阅）。
+		Events:          []string{"permission_required", "input_required", "run_completed", "run_failed", "tool_failed"},
+		DefaultEvents:   []string{"permission_required", "input_required", "run_completed", "run_failed"},
+		PostInstallHint: "Grok 从 ~/.grok/hooks/*.json 加载 hook；如正在运行，请重启会话生效。",
+	},
+	{
+		ID:               "droid",
+		ConfigKey:        "droid",
+		DisplayName:      "Droid",
+		MenuLabel:        "Droid (Factory)",
+		DesktopAppSuffix: "Droid",
+		DesktopName:      "Droid Notify",
+		// Factory Droid 通过 Notification 区分 permission_prompt / elicitation_dialog / idle_prompt，
+		// 并支持 Stop 与 SubagentStop；无回合级失败 hook。
+		Events:          []string{"permission_required", "input_required", "run_completed", "run_interrupted", "subagent_completed"},
+		DefaultEvents:   []string{"permission_required", "input_required", "run_completed"},
+		PostInstallHint: "Droid 会热重载 hooks.json，无需重启；可运行 /hooks 检查已生效的 hook。",
+		DoctorNote:      "Droid 接入变更后可在内建 /hooks 中查看生效状态",
+	},
+	{
+		ID:               "antigravity",
+		ConfigKey:        "antigravity",
+		Aliases:          []string{"agy"},
+		DisplayName:      "Antigravity",
+		MenuLabel:        "Antigravity",
+		DesktopAppSuffix: "Antigravity",
+		DesktopName:      "Antigravity Notify",
+		// Google Antigravity 通过 Stop 的 terminationReason 区分完成/失败/用户中断，
+		// 并通过 PreToolUse (matcher: ask_question) 捕获等待用户输入。
+		Events:          []string{"input_required", "run_completed", "run_failed", "run_interrupted"},
+		DefaultEvents:   []string{"input_required", "run_completed", "run_failed"},
+		PostInstallHint: "Antigravity 会在下次执行读取 hooks.json；CLI 可运行 /hooks，IDE 可在 Customizations > Hooks 查看。",
+		DoctorNote:      "Antigravity 全局 hooks 位于 ~/.gemini/config/hooks.json",
+	},
 }
 
 // Agents 按目录顺序列出受支持的规范 Agent ID。

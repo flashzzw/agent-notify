@@ -305,8 +305,14 @@ notify:
 
 func TestChannelCatalogSelectionEnvAndValidation(t *testing.T) {
 	cat := ChannelCatalog()
-	if len(cat) != 2 || cat[0].ID != "system" || cat[1].ID != "wechat-work" {
-		t.Fatalf("unexpected channel catalog: %+v", cat)
+	wantIDs := []string{"system", "wechat-work", "ntfy", "bark", "dingtalk", "slack", "webhook"}
+	if len(cat) != len(wantIDs) {
+		t.Fatalf("unexpected channel catalog size = %d, want %d: %+v", len(cat), len(wantIDs), cat)
+	}
+	for i, want := range wantIDs {
+		if cat[i].ID != want {
+			t.Fatalf("catalog[%d].ID = %q, want %q", i, cat[i].ID, want)
+		}
 	}
 	cat[0].Label = "MUTATED"
 	if got, _ := LookupChannel("system"); got.Label == "MUTATED" {
@@ -319,11 +325,12 @@ func TestChannelCatalogSelectionEnvAndValidation(t *testing.T) {
 	if _, ok := LookupChannel("unknown"); ok {
 		t.Fatal("LookupChannel accepted unknown channel")
 	}
-	if got := ChannelListText(","); got != "system,wechat-work" {
-		t.Fatalf("ChannelListText = %q, want system,wechat-work", got)
+	if got := ChannelListText(","); got != strings.Join(wantIDs, ",") {
+		t.Fatalf("ChannelListText = %q, want %q", got, strings.Join(wantIDs, ","))
 	}
-	if got := RemoteChannelIDs(); !slices.Equal(got, []string{"wechat-work"}) {
-		t.Fatalf("RemoteChannelIDs = %v, want [wechat-work]", got)
+	wantRemote := []string{"wechat-work", "ntfy", "bark", "dingtalk", "slack", "webhook"}
+	if got := RemoteChannelIDs(); !slices.Equal(got, wantRemote) {
+		t.Fatalf("RemoteChannelIDs = %v, want %v", got, wantRemote)
 	}
 
 	// ApplyChannelSelection 遇到非法渠道应保持原子性，不半修改既有配置。
@@ -334,42 +341,182 @@ func TestChannelCatalogSelectionEnvAndValidation(t *testing.T) {
 	if !ch.System.Enabled || ch.WechatWork.Enabled {
 		t.Fatalf("failed ApplyChannelSelection mutated channels: %+v", ch)
 	}
-	if err := ApplyChannelSelection(&ch, []string{"wechat-work"}); err != nil {
+	if err := ApplyChannelSelection(&ch, []string{"wechat-work", "ntfy"}); err != nil {
 		t.Fatalf("ApplyChannelSelection valid failed: %v", err)
 	}
-	if ch.System.Enabled || !ch.WechatWork.Enabled || !HasEnabledChannel(ch) {
+	if ch.System.Enabled || !ch.WechatWork.Enabled || !ch.Ntfy.Enabled || !HasEnabledChannel(ch) {
 		t.Fatalf("unexpected channels after selection: %+v", ch)
 	}
-	if got := EnabledChannels(ch); !slices.Equal(got, []string{"wechat-work"}) {
-		t.Fatalf("EnabledChannels = %v, want [wechat-work]", got)
+	if got := EnabledChannels(ch); !slices.Equal(got, []string{"wechat-work", "ntfy"}) {
+		t.Fatalf("EnabledChannels = %v, want [wechat-work ntfy]", got)
 	}
 
-	// 未配置合法 Webhook 时 ValidateChannels 应拒绝已启用的 wechat-work。
+	// 未配置合法凭据时 ValidateChannels 应拒绝已启用的渠道。
 	if err := ValidateChannels(ch); err == nil {
-		t.Fatal("ValidateChannels accepted enabled wechat-work with empty webhook")
+		t.Fatal("ValidateChannels accepted enabled channels with missing credentials")
 	}
 	ApplyChannelEnv(&ch, func(key string) string {
-		if key == "AGENT_NOTIFY_WECOM_WEBHOOK" {
+		switch key {
+		case "AGENT_NOTIFY_WECOM_WEBHOOK":
 			return "  https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=env-secret  "
+		case "AGENT_NOTIFY_NTFY_TOPIC":
+			return "agent_alerts_01"
+		default:
+			return ""
 		}
-		return ""
 	})
 	if err := ValidateChannels(ch); err != nil {
 		t.Fatalf("ValidateChannels failed after env injection: %v", err)
 	}
 	// 空环境变量不得覆盖已有凭据。
 	ApplyChannelEnv(&ch, func(string) string { return "   " })
-	if !strings.Contains(ch.WechatWork.WebhookURL, "key=env-secret") {
-		t.Fatalf("blank env overwrote webhook: %q", ch.WechatWork.WebhookURL)
+	if !strings.Contains(ch.WechatWork.WebhookURL, "key=env-secret") || ch.Ntfy.Topic != "agent_alerts_01" {
+		t.Fatalf("blank env overwrote channel config: %+v", ch)
 	}
-	// 关闭渠道后，即使 Webhook 为空也应通过校验。
+	// 关闭渠道后，即使环境变量非空也不得覆写未启用渠道已存凭据，且空凭据可通过校验。
 	ch.WechatWork.Enabled = false
+	ch.WechatWork.WebhookURL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=saved-wecom"
+	ApplyChannelEnv(&ch, func(key string) string {
+		if key == "AGENT_NOTIFY_WECOM_WEBHOOK" {
+			return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=overwritten-by-env"
+		}
+		return ""
+	})
+	if ch.WechatWork.WebhookURL != "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=saved-wecom" {
+		t.Fatalf("ApplyChannelEnv overwrote disabled channel credential: %q", ch.WechatWork.WebhookURL)
+	}
 	ch.WechatWork.WebhookURL = ""
+	ch.Ntfy.Enabled = false
+	ch.Ntfy.Topic = ""
 	if HasEnabledChannel(ch) {
 		t.Fatal("HasEnabledChannel should be false when all channels disabled")
 	}
 	if err := ValidateChannels(ch); err != nil {
-		t.Fatalf("disabled channel should not fail validation: %v", err)
+		t.Fatalf("disabled channels should not fail validation: %v", err)
+	}
+}
+
+func TestNewChannelsValidationEnvRoundTripAndRedaction(t *testing.T) {
+	// 1. 合法与非法配置边界（错误消息严禁回显凭据或 URL）
+	if err := ValidateNtfy(NtfyChannelConfig{Topic: "bad/topic?x=1"}); err == nil {
+		t.Fatal("ntfy accepted invalid topic with slash/query")
+	}
+	if err := ValidateNtfy(NtfyChannelConfig{Topic: "ok_1", Server: "https://ntfy.example/path?token=leak"}); err == nil || strings.Contains(err.Error(), "leak") {
+		t.Fatalf("ntfy server query validation = %v", err)
+	}
+	if err := ValidateNtfy(NtfyChannelConfig{Topic: "ok_1", Priority: "9"}); err == nil {
+		t.Fatal("ntfy accepted priority=9")
+	}
+	if err := ValidateNtfy(NtfyChannelConfig{Topic: "ok_1", Server: "https://ntfy.example", Token: "tk_secret", Priority: "4"}); err != nil {
+		t.Fatalf("valid ntfy rejected: %v", err)
+	}
+
+	if err := ValidateBark(BarkChannelConfig{DeviceKey: "https://api.day.app/my-secret-key"}); err == nil || strings.Contains(err.Error(), "my-secret-key") {
+		t.Fatalf("bark URL-as-key validation = %v", err)
+	}
+	if err := ValidateBark(BarkChannelConfig{DeviceKey: "bk_123", Server: "https://bark.example?k=secret"}); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("bark server query validation = %v", err)
+	}
+	if err := ValidateBark(BarkChannelConfig{DeviceKey: "bk_123", Server: "https://bark.example", Group: "dev", Sound: "bell"}); err != nil {
+		t.Fatalf("valid bark rejected: %v", err)
+	}
+
+	if err := ValidateDingTalk(DingTalkChannelConfig{WebhookURL: "https://oapi.dingtalk.com/robot/send"}); err == nil {
+		t.Fatal("dingtalk accepted URL without access_token")
+	}
+	if err := ValidateDingTalk(DingTalkChannelConfig{WebhookURL: "https://evil.example/robot/send?access_token=tok_leak"}); err == nil || strings.Contains(err.Error(), "tok_leak") {
+		t.Fatalf("dingtalk host validation = %v", err)
+	}
+	if err := ValidateDingTalk(DingTalkChannelConfig{WebhookURL: "https://oapi.dingtalk.com/robot/send?access_token=abc", Secret: "SEC bad space"}); err == nil {
+		t.Fatal("dingtalk accepted secret with spaces")
+	}
+	if err := ValidateDingTalk(DingTalkChannelConfig{WebhookURL: "https://oapi.dingtalk.com/robot/send?access_token=abc", Secret: "SEC123456"}); err != nil {
+		t.Fatalf("valid dingtalk rejected: %v", err)
+	}
+
+	if err := ValidateSlack("https://hooks.slack.com/services/"); err == nil {
+		t.Fatal("slack accepted empty services path")
+	}
+	if err := ValidateSlack("https://evil.example/services/T/B/secret"); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("slack host validation = %v", err)
+	}
+	if err := ValidateSlack("https://hooks.slack.com/services/T000/B000/XXXX"); err != nil {
+		t.Fatalf("valid slack rejected: %v", err)
+	}
+
+	if err := ValidateCustomWebhook(WebhookChannelConfig{URL: "ftp://example.com/hook"}); err == nil {
+		t.Fatal("custom webhook accepted ftp")
+	}
+	if err := ValidateCustomWebhook(WebhookChannelConfig{URL: "https://hook.example/v1", HeaderName: "Content-Type", HeaderValue: "text/plain"}); err == nil {
+		t.Fatal("custom webhook allowed overriding Content-Type")
+	}
+	if err := ValidateCustomWebhook(WebhookChannelConfig{URL: "https://hook.example/v1", HeaderName: "Host", HeaderValue: "evil"}); err == nil {
+		t.Fatal("custom webhook allowed overriding Host")
+	}
+	if err := ValidateCustomWebhook(WebhookChannelConfig{URL: "https://hook.example/v1", HeaderName: "X-API-Key", HeaderValue: "hv_secret"}); err != nil {
+		t.Fatalf("valid custom webhook rejected: %v", err)
+	}
+
+	// 2. 多环境变量注入 + 保存往返 + Redacted 全面脱敏
+	env := map[string]string{
+		"AGENT_NOTIFY_NTFY_TOPIC":           "alerts_prod",
+		"AGENT_NOTIFY_NTFY_SERVER":          "https://ntfy.internal.example",
+		"AGENT_NOTIFY_NTFY_TOKEN":           "ntfy_secret_token_999",
+		"AGENT_NOTIFY_NTFY_PRIORITY":        "4",
+		"AGENT_NOTIFY_BARK_KEY":             "bark_secret_key_888",
+		"AGENT_NOTIFY_BARK_SERVER":          "https://bark.internal.example",
+		"AGENT_NOTIFY_BARK_GROUP":           "AgentGroup",
+		"AGENT_NOTIFY_BARK_SOUND":           "chime",
+		"AGENT_NOTIFY_DINGTALK_WEBHOOK":     "https://oapi.dingtalk.com/robot/send?access_token=ding_tok_777",
+		"AGENT_NOTIFY_DINGTALK_SECRET":      "SEC_ding_secret_666",
+		"AGENT_NOTIFY_SLACK_WEBHOOK":        "https://hooks.slack.com/services/T1/B2/slack_secret_555",
+		"AGENT_NOTIFY_WEBHOOK_URL":          "https://events.internal.example/notify?k=wh_url_444",
+		"AGENT_NOTIFY_WEBHOOK_HEADER_NAME":  "X-Hook-Auth",
+		"AGENT_NOTIFY_WEBHOOK_HEADER_VALUE": "Bearer wh_header_secret_333",
+	}
+	cfg := Default()
+	_, claude, _ := cfg.Target("claude")
+	if err := ApplyChannelSelection(&claude.Channels, []string{"ntfy", "bark", "dingtalk", "slack", "webhook"}); err != nil {
+		t.Fatal(err)
+	}
+	ApplyChannelEnv(&claude.Channels, func(k string) string { return env[k] })
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save with all new channels failed: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load round-trip failed: %v", err)
+	}
+	_, got, _ := loaded.Target("claude")
+	if got.Channels.Ntfy.Token != "ntfy_secret_token_999" || got.Channels.Bark.DeviceKey != "bark_secret_key_888" ||
+		got.Channels.DingTalk.Secret != "SEC_ding_secret_666" || got.Channels.Webhook.HeaderValue != "Bearer wh_header_secret_333" {
+		t.Fatalf("round-trip lost channel fields: %+v", got.Channels)
+	}
+
+	redacted, err := loaded.Redacted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	redactedStr := string(redacted)
+	for _, secret := range []string{
+		"ntfy_secret_token_999",
+		"bark_secret_key_888",
+		"ding_tok_777",
+		"SEC_ding_secret_666",
+		"slack_secret_555",
+		"wh_url_444",
+		"wh_header_secret_333",
+	} {
+		if strings.Contains(redactedStr, secret) {
+			t.Fatalf("Redacted() leaked secret %q:\n%s", secret, redactedStr)
+		}
+	}
+	for _, visible := range []string{"alerts_prod", "AgentGroup", "X-Hook-Auth"} {
+		if !strings.Contains(redactedStr, visible) {
+			t.Fatalf("Redacted() hid non-sensitive field %q:\n%s", visible, redactedStr)
+		}
 	}
 }
 

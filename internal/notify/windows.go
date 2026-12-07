@@ -19,13 +19,21 @@ var toastScript string
 
 // WindowsSender uses Windows PowerShell on native Windows and WSL.
 // XML-escaped Base64 payloads never become executable code.
-type WindowsSender struct{ run Runner }
+type WindowsSender struct {
+	run    Runner
+	urgent bool
+}
 
 func NewWindowsSender(run Runner) *WindowsSender {
+	return NewWindowsSenderWithUrgent(run, false)
+}
+
+// NewWindowsSenderWithUrgent 创建支持 Win11 urgent opt-in 的 Windows Toast 发送器。
+func NewWindowsSenderWithUrgent(run Runner, urgent bool) *WindowsSender {
 	if run == nil {
 		run = DefaultRunner
 	}
-	return &WindowsSender{run: run}
+	return &WindowsSender{run: run, urgent: urgent}
 }
 
 func (s *WindowsSender) Name() string { return "system" }
@@ -40,6 +48,7 @@ func (s *WindowsSender) Send(ctx context.Context, msg Message) error {
 		Title:       msg.Title,
 		Body:        msg.Body,
 		Attribution: attributionText(msg),
+		Urgent:      s.urgent,
 	}))
 	if err != nil {
 		return fmt.Errorf("encode Windows notification: %w", err)

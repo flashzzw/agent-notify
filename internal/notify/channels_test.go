@@ -40,6 +40,26 @@ func TestChannelFactoriesMatchConfigCatalog(t *testing.T) {
 			Enabled:    true,
 			WebhookURL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=contract-check",
 		},
+		Ntfy: config.NtfyChannelConfig{
+			Enabled: true,
+			Topic:   "agent_contract_check",
+		},
+		Bark: config.BarkChannelConfig{
+			Enabled:   true,
+			DeviceKey: "bark-contract-key",
+		},
+		DingTalk: config.DingTalkChannelConfig{
+			Enabled:    true,
+			WebhookURL: "https://oapi.dingtalk.com/robot/send?access_token=contract-check",
+		},
+		Slack: config.SlackChannelConfig{
+			Enabled:    true,
+			WebhookURL: "https://hooks.slack.com/services/T000/B000/contract-check",
+		},
+		Webhook: config.WebhookChannelConfig{
+			Enabled: true,
+			URL:     "https://events.example.com/notify",
+		},
 	}
 	noopRunner := func(context.Context, string, io.Reader, ...string) error { return nil }
 

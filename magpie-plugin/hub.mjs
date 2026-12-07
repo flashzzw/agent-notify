@@ -8,8 +8,10 @@ import { options, activeChannels, EVENTS } from "./options.mjs"
 import { agentId, build, buildSignIn, originKind, originOf } from "./message.mjs"
 import { send } from "./channels.mjs"
 import eventSchemaModule from "./page/events-schema.js"
+import agentSchemaModule from "./page/agents-schema.js"
 
 const { TIMED_EVENTS, TURN_END_EVENTS } = eventSchemaModule
+const { HOOK_REPORTS_FAILURE_AGENTS } = agentSchemaModule
 
 // 有 hook 上报的这段时间内，网关判定的回合结束不再发：hook 的事件更全（授权、
 // 输入），两边都发就是重复。「有 hook 上报」按两种方式认：
@@ -20,8 +22,8 @@ const { TIMED_EVENTS, TURN_END_EVENTS } = eventSchemaModule
 const HOOK_ACTIVE = 12 * 3600 * 1000
 // hook 自己会报「回合失败」的 Agent（与 Go 端 config.AgentsReportingEvent("run_failed") 严格对齐，
 // 由 contracts/magpie-event-v1.json 双向契约守卫）。
-// 其余的（Codex）hook 没有失败事件：网关判定的失败对它照发，否则两边都不出声。
-export const HOOK_REPORTS_FAILURE = new Set(["claude", "omo"])
+// 其余的（Codex、ZCode、Droid）hook 没有回合级失败事件：网关判定的失败对它们照发，否则两边都不出声。
+export const HOOK_REPORTS_FAILURE = new Set(HOOK_REPORTS_FAILURE_AGENTS)
 // 回合结束的两种事件：两个来源都可能报同一次
 const ENDS = new Set(TURN_END_EVENTS)
 const TIMED = new Set(TIMED_EVENTS)

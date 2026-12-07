@@ -9,14 +9,16 @@ import (
 // 事件白名单校验、默认订阅集、通知显示名、默认正文、企微 emoji、菜单标签与跨端契约守卫
 // 均由此派生，彻底消除跨包平行 switch / map 表。
 type EventSpec struct {
-	ID              string
-	DisplayName     string
-	DefaultBody     string
-	Emoji           string
-	Subscribable    bool
-	DefaultSelected bool
-	Timed           bool
-	TurnEnd         bool
+	ID                     string
+	DisplayName            string
+	DefaultBody            string
+	Emoji                  string
+	Subscribable           bool
+	DefaultSelected        bool
+	Timed                  bool
+	TurnEnd                bool
+	ToastExpirationSeconds int
+	ToastUrgentEligible    bool
 }
 
 const defaultEventEmoji = "🔔"
@@ -25,71 +27,84 @@ const defaultEventEmoji = "🔔"
 // 前 7 项为可订阅通知事件，后 2 项为内部/兼容生命周期事件（不可出现在用户订阅白名单中）。
 var eventCatalog = []EventSpec{
 	{
-		ID:              "permission_required",
-		DisplayName:     "等待授权",
-		Emoji:           "🔐",
-		Subscribable:    true,
-		DefaultSelected: true,
+		ID:                     "permission_required",
+		DisplayName:            "等待授权",
+		Emoji:                  "🔐",
+		Subscribable:           true,
+		DefaultSelected:        true,
+		ToastExpirationSeconds: 1800,
+		ToastUrgentEligible:    true,
 	},
 	{
-		ID:              "input_required",
-		DisplayName:     "等待输入",
-		Emoji:           "⌨️",
-		Subscribable:    true,
-		DefaultSelected: true,
+		ID:                     "input_required",
+		DisplayName:            "等待输入",
+		Emoji:                  "⌨️",
+		Subscribable:           true,
+		DefaultSelected:        true,
+		ToastExpirationSeconds: 1800,
+		ToastUrgentEligible:    true,
 	},
 	{
-		ID:              "run_completed",
-		DisplayName:     "运行完成",
-		DefaultBody:     "任务已完成，请查看结果",
-		Emoji:           "✅",
-		Subscribable:    true,
-		DefaultSelected: true,
-		Timed:           true,
-		TurnEnd:         true,
+		ID:                     "run_completed",
+		DisplayName:            "运行完成",
+		DefaultBody:            "任务已完成，请查看结果",
+		Emoji:                  "✅",
+		Subscribable:           true,
+		DefaultSelected:        true,
+		Timed:                  true,
+		TurnEnd:                true,
+		ToastExpirationSeconds: 300,
 	},
 	{
-		ID:              "run_failed",
-		DisplayName:     "运行失败",
-		DefaultBody:     "任务运行失败，请查看对话",
-		Emoji:           "❌",
-		Subscribable:    true,
-		DefaultSelected: true,
-		Timed:           true,
-		TurnEnd:         true,
+		ID:                     "run_failed",
+		DisplayName:            "运行失败",
+		DefaultBody:            "任务运行失败，请查看对话",
+		Emoji:                  "❌",
+		Subscribable:           true,
+		DefaultSelected:        true,
+		Timed:                  true,
+		TurnEnd:                true,
+		ToastExpirationSeconds: 900,
+		ToastUrgentEligible:    true,
 	},
 	{
-		ID:           "run_interrupted",
-		DisplayName:  "运行中断",
-		DefaultBody:  "运行已被中断",
-		Emoji:        "🛑",
-		Subscribable: true,
-		Timed:        true,
+		ID:                     "run_interrupted",
+		DisplayName:            "运行中断",
+		DefaultBody:            "运行已被中断",
+		Emoji:                  "🛑",
+		Subscribable:           true,
+		Timed:                  true,
+		ToastExpirationSeconds: 120,
 	},
 	{
-		ID:           "subagent_completed",
-		DisplayName:  "子代理完成",
-		DefaultBody:  "子代理任务已完成",
-		Emoji:        "🤖",
-		Subscribable: true,
-		Timed:        true,
+		ID:                     "subagent_completed",
+		DisplayName:            "子代理完成",
+		DefaultBody:            "子代理任务已完成",
+		Emoji:                  "🤖",
+		Subscribable:           true,
+		Timed:                  true,
+		ToastExpirationSeconds: 180,
 	},
 	{
-		ID:           "tool_failed",
-		DisplayName:  "工具失败",
-		Emoji:        "⚠️",
-		Subscribable: true,
+		ID:                     "tool_failed",
+		DisplayName:            "工具失败",
+		DefaultBody:            "工具执行失败，请查看详情",
+		Emoji:                  "⚠️",
+		Subscribable:           true,
+		ToastExpirationSeconds: 600,
 	},
 	{
-		ID:          "turn_started",
-		DisplayName: "回合开始",
-		Emoji:       defaultEventEmoji,
+		ID:                     "turn_started",
+		DisplayName:            "回合开始",
+		Emoji:                  defaultEventEmoji,
+		ToastExpirationSeconds: 300,
 	},
 	{
-		ID:          "session_start",
-		DisplayName: "会话开始",
-		DefaultBody: "新的 Agent 会话已开始",
-		Emoji:       defaultEventEmoji,
+		ID:                     "session_start",
+		DisplayName:            "会话开始",
+		DefaultBody:            "新的 Agent 会话已开始",
+		Emoji:                  defaultEventEmoji,
+		ToastExpirationSeconds: 180,
 	},
 }
 

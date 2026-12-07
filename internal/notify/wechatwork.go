@@ -1,16 +1,12 @@
 package notify
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"path"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/flashzzw/agent-notify/internal/config"
 )
@@ -36,52 +32,26 @@ func (s *WechatWorkSender) Send(ctx context.Context, msg Message) error {
 	if s.webhookURL == "" {
 		return fmt.Errorf("wechat-work: webhook_url is empty")
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-	}
 
-	content := s.buildText(msg)
 	payload := map[string]any{
 		"msgtype": "text",
 		"text": map[string]any{
-			"content": content,
+			"content": s.buildText(msg),
 		},
 	}
 
-	body, err := json.Marshal(payload)
+	status, body, err := postJSON(ctx, s.httpClient, "wechat-work", s.webhookURL, payload, nil)
 	if err != nil {
-		return fmt.Errorf("wechat-work: marshal payload: %w", err)
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("wechat-work: unexpected status %d", status)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("wechat-work: invalid webhook request")
-	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		// The webhook contains the bot secret in its query string. Never include
-		// the URL or the wrapped transport error in a user-facing error.
-		return fmt.Errorf("wechat-work: send request failed")
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		// Response text can reflect the credential-bearing request URL.
-		return fmt.Errorf("wechat-work: unexpected status %d", resp.StatusCode)
-	}
-
-	// Parse response to check errcode
 	var result struct {
 		ErrCode *int `json:"errcode"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&result); err != nil {
-		return fmt.Errorf("wechat-work: invalid API response")
-	}
-	if result.ErrCode == nil {
+	if err := json.Unmarshal(body, &result); err != nil || result.ErrCode == nil {
 		return fmt.Errorf("wechat-work: invalid API response")
 	}
 	if *result.ErrCode != 0 {
@@ -98,29 +68,17 @@ func (s *WechatWorkSender) buildText(msg Message) string {
 	if !msg.CustomTitle && title == FormatTitle(msg.Agent, msg.Event) {
 		title = appDisplayName(msg.Agent) + " · " + eventDisplayName(msg.Event)
 	}
-	prefix := config.EventEmoji(msg.Event) + " " + truncateWechatText(title, 240) + "\n消息内容：\n"
+	prefix := config.EventEmoji(msg.Event) + " " + truncateUTF8Bytes(title, 240) + "\n消息内容：\n"
 	metadata := []string{"时间：" + time.Now().Format("2006-01-02 15:04:05")}
 	if workspace := strings.TrimSpace(msg.Workspace); workspace != "" {
-		project := path.Base(strings.ReplaceAll(workspace, `\`, "/"))
-		metadata = append(metadata, "项目："+truncateWechatText(project, 160), "工作目录："+truncateWechatText(workspace, 400))
+		if project := projectBase(workspace); project != "" {
+			metadata = append(metadata, "项目："+truncateUTF8Bytes(project, 160))
+		}
+		metadata = append(metadata, "工作目录："+truncateUTF8Bytes(workspace, 400))
 	}
 	if msg.SessionID != "" {
-		metadata = append(metadata, "会话："+truncateWechatText(msg.SessionID, 80))
+		metadata = append(metadata, "会话："+truncateUTF8Bytes(msg.SessionID, 80))
 	}
 	suffix := "\n" + strings.Join(metadata, "\n")
-	return prefix + truncateWechatText(msg.Body, 2048-len(prefix)-len(suffix)) + suffix
-}
-
-// Byte limits must not split a Chinese character or emoji. All callers reserve
-// at least len("…") bytes, including when metadata reaches its individual caps.
-func truncateWechatText(text string, maxBytes int) string {
-	text = strings.ToValidUTF8(text, "�")
-	if len(text) <= maxBytes {
-		return text
-	}
-	end := maxBytes - len("…")
-	for end > 0 && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end] + "…"
+	return prefix + truncateUTF8Bytes(msg.Body, 2048-len(prefix)-len(suffix)) + suffix
 }

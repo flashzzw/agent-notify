@@ -13,7 +13,10 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import eventSchemaModule from "./page/events-schema.js"
+import agentSchemaModule from "./page/agents-schema.js"
 import { emit } from "./hub.mjs"
+
+const { normalizeAgentId } = agentSchemaModule
 
 export const PROTOCOL_VERSION = 1
 export const TOKEN_HEADER = "x-agent-notify-token"
@@ -39,7 +42,7 @@ const str = (v, max) => typeof v === "string" ? v.slice(0, max) : ""
 export function parseEvent(body) {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return null
   if (body.v !== PROTOCOL_VERSION || !KINDS.has(body.event)) return null
-  const agent = str(body.agent, 40).trim().toLowerCase()
+  const agent = normalizeAgentId(str(body.agent, 40))
   if (!agent && body.event !== "test") return null
   const origin = str(body.origin, 80)
   return {

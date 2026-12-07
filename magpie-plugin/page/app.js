@@ -1,6 +1,6 @@
 // Agent Notify 的配置页：直接编辑插件选项，不用碰任何文件。页面在沙箱框架里，
 // 没有网络，只通过 _magpie/bridge.js 读写本插件自己的选项；通知不从页面发出。
-// 渠道与事件列表、默认值、表单字段与校验规则全部来自共享 schema（channels-schema.js / events-schema.js）。
+// 渠道、事件与 Agent 列表、默认值、表单字段与校验规则全部来自共享 schema（channels-schema.js / events-schema.js / agents-schema.js）。
 // 保存时整份写回：页面上没有对应控件的字段（比如 port、cooldownSeconds）原样保留。
 // 样式沿用 @magpie-community/gateway-notify 的 page/style.css（MIT）。
 (function () {
@@ -8,6 +8,9 @@
   var root = document.getElementById("root")
   var schema = window.AgentNotifyChannels
   var eventSchema = window.AgentNotifyEvents
+  var agentSchema = window.AgentNotifyAgents
+  var hookAgentHint = "<" + agentSchema.HOOK_AGENT_IDS.join("|") + ">"
+  var hookAgentPlaceholder = agentSchema.HOOK_AGENT_IDS.join(", ")
 
   // 渠道与事件默认值由共享 schema 生成，其余字段与 options.mjs 保持一致
   var DEFAULTS = {
@@ -23,7 +26,7 @@
     "渠道": "Channels",
     "通知哪些事件": "What to notify",
     "需要在 Agent 里安装 hook 上报": "needs the agent's hook installed",
-    "事件说明": "The gateway sees only turns that finish or fail. The others are reported by the agent's own hooks: run agent-notify install --agent <claude|codex|omo> --magpie on each side (WSL and Windows).",
+    "事件说明": "The gateway sees only turns that finish or fail. The others are reported by the agent's own hooks: run agent-notify install --agent " + hookAgentHint + " --magpie on each side (WSL and Windows).",
     "内容与时机": "Content and timing",
     "只通知超过（秒）的回合": "Only turns longer than (seconds)",
     "附上模型回复的开头": "Include the start of the reply",
@@ -34,10 +37,11 @@
     "保存": "Save", "已保存": "Saved", "有未保存的更改": "Unsaved changes",
     "保存失败": "Could not save", "读取设置失败": "Could not read the settings"
   }
-  var HINT_ZH = "网关只能看到回合完成和失败。其余事件由 Agent 自己的 hook 上报：在 WSL 和 Windows 两侧分别运行 agent-notify install --agent <claude|codex|omo> --magpie。"
+  var HINT_ZH = "网关只能看到回合完成和失败。其余事件由 Agent 自己的 hook 上报：在 WSL 和 Windows 两侧分别运行 agent-notify install --agent " + hookAgentHint + " --magpie。"
   var ui = "zh"
   function t(s) { return ui === "zh" ? (s === "事件说明" ? HINT_ZH : s === "标题" ? "Agent 通知" : s) : (TEXT[s] || s) }
   function pick(dict, fallback) { return dict ? (dict[ui] || dict.zh || dict.en || fallback || "") : (fallback || "") }
+  function pickPlaceholder(p) { return typeof p === "string" ? p : pick(p, "") }
 
   var saved = null // 插件当前保存的选项
   var draft = null // 页面上正在编辑的
@@ -135,10 +139,46 @@
       body.hidden = cfg.enabled !== true
       var fields = el("div", "fields")
       def.fields.forEach(function (f) {
-        var lab = el("label", "", pick(f.label, f.key))
+        var fieldLabel = pick(f.label, f.key)
+        var fieldId = "ch-" + def.id + "-" + f.key
+        var lab = el("label", "", fieldLabel)
+        lab.htmlFor = fieldId
+        if (f.type === "select") {
+          var sel = el("select")
+          sel.id = fieldId
+          var cur = cfg[f.key] != null ? String(cfg[f.key]) : String(f.default || "")
+          ;(f.options || []).forEach(function (opt) {
+            var o = el("option", "", pick(opt.label, opt.value))
+            o.value = opt.value
+            if (opt.value === cur) o.selected = true
+            sel.appendChild(o)
+          })
+          sel.value = cur
+          sel.addEventListener("change", function () {
+            cfg[f.key] = sel.value
+            check()
+            change()
+          })
+          fields.append(lab, sel)
+          return
+        }
+        if (f.type === "boolean") {
+          var wrap = el("div", "field-bool")
+          var textBox = el("span", "field-bool-text")
+          textBox.appendChild(lab)
+          if (f.hint) textBox.appendChild(el("span", "sub", pick(f.hint, "")))
+          var sw = toggle(cfg[f.key] === true, fieldLabel, function (v) {
+            cfg[f.key] = v
+            check()
+            change()
+          })
+          sw.id = fieldId
+          wrap.append(textBox, sw)
+          fields.appendChild(wrap)
+          return
+        }
         var inp = el("input")
-        inp.id = "ch-" + def.id + "-" + f.key
-        lab.htmlFor = inp.id
+        inp.id = fieldId
         inp.type = f.secret ? "password" : f.type === "number" ? "number" : "text"
         if (f.type === "number") {
           if (typeof f.min === "number") inp.min = String(f.min)
@@ -146,18 +186,24 @@
         } else {
           inp.autocomplete = "off"
           inp.spellcheck = false
-          if (f.placeholder) inp.placeholder = f.placeholder
+          var ph = pickPlaceholder(f.placeholder)
+          if (ph) inp.placeholder = ph
         }
         inp.value = cfg[f.key] != null ? String(cfg[f.key]) : ""
         inp.addEventListener("input", function () {
           if (f.type === "number") {
-            var n = Number(inp.value)
-            if (Number.isFinite(n)) {
-              if (typeof f.min === "number" && n < f.min) n = f.min
-              if (typeof f.max === "number" && n > f.max) n = f.max
-              cfg[f.key] = f.integer ? Math.trunc(n) : n
-            } else {
+            var raw = inp.value.trim()
+            if (raw === "") {
               cfg[f.key] = f.default
+            } else {
+              var n = Number(raw)
+              if (Number.isFinite(n)) {
+                if (typeof f.min === "number" && n < f.min) n = f.min
+                if (typeof f.max === "number" && n > f.max) n = f.max
+                cfg[f.key] = f.integer ? Math.trunc(n) : n
+              } else {
+                cfg[f.key] = f.default
+              }
             }
           } else {
             cfg[f.key] = inp.value.trim()
@@ -241,7 +287,7 @@
     box.appendChild(switchRow(t("账号需要重新登录时通知"), draft.accounts !== false, function (v) { draft.accounts = v; change() }))
     var ag = el("div", "row")
     var al = el("label", "", t("只限这些 Agent（id，逗号分隔，留空为全部）"))
-    var ai = el("input"); ai.type = "text"; ai.placeholder = "claude, codex, omo"; ai.style.maxWidth = "200px"; ai.spellcheck = false
+    var ai = el("input"); ai.type = "text"; ai.placeholder = hookAgentPlaceholder; ai.style.maxWidth = "260px"; ai.spellcheck = false
     ai.id = "agents"; al.htmlFor = ai.id
     ai.value = draft.agents.join(", ")
     ai.addEventListener("input", function () { draft.agents = ai.value.split(",").map(function (s) { return s.trim() }).filter(Boolean); change() })

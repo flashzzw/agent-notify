@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,11 @@ func TestDesktopNotificationUsesAgentIdentityAndEmbeddedLogo(t *testing.T) {
 		{"claude", "AgentNotify.Desktop.Claude", "Claude Notify"},
 		{"omo", "AgentNotify.Desktop.OMO", "OMO Notify"},
 		{"opencode", "AgentNotify.Desktop.OMO", "OMO Notify"},
+		{"zcode", "AgentNotify.Desktop.ZCode", "ZCode Notify"},
+		{"grok", "AgentNotify.Desktop.Grok", "Grok Notify"},
+		{"droid", "AgentNotify.Desktop.Droid", "Droid Notify"},
+		{"antigravity", "AgentNotify.Desktop.Antigravity", "Antigravity Notify"},
+		{"agy", "AgentNotify.Desktop.Antigravity", "Antigravity Notify"},
 		{"unknown'; throw 'injected", "AgentNotify.Desktop", "Agent Notify"},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
@@ -244,7 +250,7 @@ func TestDesktopNotificationUsesAgentIdentityAndEmbeddedLogo(t *testing.T) {
 
 func TestBuildToastRequestPolicyControlCharsAndAttribution(t *testing.T) {
 	def := ToastPolicyForEvent("permission_required")
-	if def.Duration != "long" || def.ExpirationSeconds != 300 || def.Scenario != "" || def.AudioSrc != "ms-winsoundevent:Notification.Default" {
+	if def.Duration != "long" || def.ExpirationSeconds != 1800 || def.Scenario != "" || def.AudioSrc != "ms-winsoundevent:Notification.Default" {
 		t.Fatalf("unexpected default policy: %+v", def)
 	}
 
@@ -305,6 +311,363 @@ func TestBuildToastRequestPolicyControlCharsAndAttribution(t *testing.T) {
 	if strings.Contains(custom.XML, `placement="attribution"`) {
 		t.Fatalf("blank attribution should be omitted: %s", custom.XML)
 	}
+}
+
+func TestToastPolicyPerEventExpirationAndUrgentOptIn(t *testing.T) {
+	wantExpiration := map[string]int{
+		"permission_required": 1800,
+		"input_required":      1800,
+		"run_completed":       300,
+		"run_failed":          900,
+		"run_interrupted":     120,
+		"subagent_completed":  180,
+		"tool_failed":         600,
+		"turn_started":        300,
+		"session_start":       180,
+		"test":                60,
+		"account":             1800,
+		"unknown_future":      300,
+	}
+	wantUrgent := map[string]bool{
+		"permission_required": true,
+		"input_required":      true,
+		"run_failed":          true,
+		"account":             true,
+	}
+
+	for event, exp := range wantExpiration {
+		off := ToastPolicyForEventWithUrgent(event, false)
+		if off.ExpirationSeconds != exp || off.Scenario != "" {
+			t.Errorf("event=%s urgent=false: got %+v, want exp=%d scenario=''", event, off, exp)
+		}
+		on := ToastPolicyForEventWithUrgent(event, true)
+		wantScenario := ""
+		if wantUrgent[event] {
+			wantScenario = "urgent"
+		}
+		if on.ExpirationSeconds != exp || on.Scenario != wantScenario {
+			t.Errorf("event=%s urgent=true: got %+v, want exp=%d scenario=%q", event, on, exp, wantScenario)
+		}
+	}
+
+	// 验证 NewWindowsSenderWithUrgent 仅对高优事件写入 scenario="urgent"
+	var gotRequests []desktopTestRequest
+	sender := NewWindowsSenderWithUrgent(func(_ context.Context, _ string, input io.Reader, _ ...string) error {
+		gotRequests = append(gotRequests, readDesktopTestRequest(t, input))
+		return nil
+	}, true)
+	for _, ev := range []string{"permission_required", "run_completed", "run_failed", "test"} {
+		if err := sender.Send(context.Background(), Message{Agent: "claude", Event: ev, Title: "t", Body: "b"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(gotRequests) != 4 {
+		t.Fatalf("got %d requests", len(gotRequests))
+	}
+	if !strings.Contains(gotRequests[0].XML, `scenario="urgent"`) || gotRequests[0].ExpirationSeconds != 1800 {
+		t.Fatalf("permission_required should be urgent+1800s: %+v", gotRequests[0])
+	}
+	if strings.Contains(gotRequests[1].XML, `scenario="urgent"`) || gotRequests[1].ExpirationSeconds != 300 {
+		t.Fatalf("run_completed must not be urgent: %+v", gotRequests[1])
+	}
+	if !strings.Contains(gotRequests[2].XML, `scenario="urgent"`) || gotRequests[2].ExpirationSeconds != 900 {
+		t.Fatalf("run_failed should be urgent+900s: %+v", gotRequests[2])
+	}
+	if strings.Contains(gotRequests[3].XML, `scenario="urgent"`) || gotRequests[3].ExpirationSeconds != 60 {
+		t.Fatalf("test should be non-urgent+60s: %+v", gotRequests[3])
+	}
+}
+
+func decodeEncodedPSCommand(t *testing.T, args []string) (encoded string, script string) {
+	t.Helper()
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-EncodedCommand" {
+			encoded = args[i+1]
+			break
+		}
+	}
+	if encoded == "" {
+		t.Fatalf("missing -EncodedCommand in args: %v", args)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode -EncodedCommand: %v", err)
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[2*i:])
+	}
+	return encoded, string(utf16.Decode(units))
+}
+
+func TestToastAndProbeScriptSafetyAndWin10CompatContract(t *testing.T) {
+	// 1. 经公开 NewWindowsSender runner 捕获实际传给 PowerShell 的 toast 脚本，验证契约与单向约束
+	var toastEncoded, capturedToastScript string
+	sender := NewWindowsSender(func(_ context.Context, _ string, _ io.Reader, args ...string) error {
+		toastEncoded, capturedToastScript = decodeEncodedPSCommand(t, args)
+		return nil
+	})
+	if err := sender.Send(context.Background(), Message{Agent: "claude", Event: "run_completed", Title: "t", Body: "b"}); err != nil {
+		t.Fatalf("toast send failed: %v", err)
+	}
+	for _, required := range []string{
+		"Write-AtomicFile",
+		"AgentNotifyLnk",
+		"Agent Notify",
+		"rundll32.exe",
+		"$iconChanged",
+		"CurrentBuild",
+		"22000",
+		"scenario",
+		"CreateToastNotifier",
+	} {
+		if !strings.Contains(capturedToastScript, required) {
+			t.Fatalf("toast.ps1 missing required contract marker %q", required)
+		}
+	}
+	for _, forbidden := range []string{"ToastActivatorCLSID", "anfocus", "ActivationArguments"} {
+		if strings.Contains(capturedToastScript, forbidden) {
+			t.Fatalf("toast.ps1 must stay strictly one-way (found %q)", forbidden)
+		}
+	}
+	if len(toastEncoded) > 28000 {
+		t.Fatalf("toast.ps1 encoded length = %d, too close to CreateProcess 32767 limit", len(toastEncoded))
+	}
+
+	// 2. 经公开 DiagnoseDesktopWith + ProbeRunner 捕获实际探针脚本和 stdin，验证只读契约与仅检查已启用 Agent 快捷方式
+	var probeEncoded, capturedProbeScript string
+	var probeInput struct {
+		ExpectedShortcuts []string `json:"ExpectedShortcuts"`
+	}
+	psFound := func(string) (string, error) { return "powershell.exe", nil }
+	diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+		GOOS:          "windows",
+		LookPath:      psFound,
+		EnabledAgents: []string{"claude"},
+		ProbeRunner: func(_ context.Context, _ string, stdin io.Reader, args ...string) ([]byte, error) {
+			probeEncoded, capturedProbeScript = decodeEncodedPSCommand(t, args)
+			rawIn, err := io.ReadAll(stdin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodedIn, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(rawIn)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(decodedIn, &probeInput); err != nil {
+				t.Fatal(err)
+			}
+			return []byte(`{"osBuild":22631,"osDisplayVersion":"23H2","quietHoursProfile":0,"notificationState":5,"globalToastEnabled":true}`), nil
+		},
+	})
+	if !diag.Available || diag.Summary() != "windows · Windows 11 23H2 (Build 22631) · 勿扰=关闭" {
+		t.Fatalf("unexpected probe diag: %+v summary=%q", diag, diag.Summary())
+	}
+	if !slices.Equal(probeInput.ExpectedShortcuts, []string{"Claude Notify"}) {
+		t.Fatalf("ExpectedShortcuts = %v, want only enabled agent [Claude Notify]", probeInput.ExpectedShortcuts)
+	}
+	for _, required := range []string{
+		"CurrentBuild",
+		"SHQueryUserNotificationState",
+		"NtQueryWnfStateData",
+		"0x0D83063EA3BF1C75UL",
+		"Agent Notify",
+	} {
+		if !strings.Contains(capturedProbeScript, required) {
+			t.Fatalf("desktop_probe.ps1 missing required probe marker %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		"Set-ItemProperty",
+		"New-Item",
+		"WriteAllBytes",
+		"CreateToastNotifier",
+		"ToastNotificationManager",
+	} {
+		if strings.Contains(capturedProbeScript, forbidden) {
+			t.Fatalf("desktop_probe.ps1 must remain read-only (found %q)", forbidden)
+		}
+	}
+	if len(probeEncoded) > 20000 {
+		t.Fatalf("desktop_probe.ps1 encoded length = %d, exceeds budget", len(probeEncoded))
+	}
+
+	// 未启用任何系统通知 Agent 时，探针不检查快捷方式（不产生误报）
+	probeInput.ExpectedShortcuts = nil
+	DiagnoseDesktopWith(context.Background(), DesktopEnv{
+		GOOS:     "windows",
+		LookPath: psFound,
+		ProbeRunner: func(_ context.Context, _ string, stdin io.Reader, _ ...string) ([]byte, error) {
+			rawIn, _ := io.ReadAll(stdin)
+			decodedIn, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(rawIn)))
+			_ = json.Unmarshal(decodedIn, &probeInput)
+			return []byte(`{"osBuild":19045,"osDisplayVersion":"22H2","quietHoursProfile":1,"notificationState":5}`), nil
+		},
+	})
+	if len(probeInput.ExpectedShortcuts) != 0 {
+		t.Fatalf("no enabled agents should check zero shortcuts, got %v", probeInput.ExpectedShortcuts)
+	}
+}
+
+func TestDesktopEnvironmentMatrix(t *testing.T) {
+	// 1. WSL1 vs WSL2 vs Native 检测
+	envMap := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	if v := DetectWSLVersion("windows", "", envMap(nil)); v != 0 {
+		t.Fatalf("windows WSL version = %d, want 0", v)
+	}
+	if v := DetectWSLVersion("linux", "6.8.0-generic", envMap(nil)); v != 0 {
+		t.Fatalf("native linux WSL version = %d, want 0", v)
+	}
+	if v := DetectWSLVersion("linux", "4.4.0-19041-Microsoft", envMap(map[string]string{"WSL_DISTRO_NAME": "Ubuntu"})); v != 1 {
+		t.Fatalf("WSL1 version = %d, want 1", v)
+	}
+	if v := DetectWSLVersion("linux", "6.18.40.1-microsoft-standard-WSL2", envMap(map[string]string{"WSL_DISTRO_NAME": "Ubuntu", "WSL_INTEROP": "/run/WSL/1_interop"})); v != 2 {
+		t.Fatalf("WSL2 version = %d, want 2", v)
+	}
+
+	// 2. Win10 / Win11 版本标签
+	if got := WindowsVersionLabel(19044, "21H2"); got != "Windows 10 21H2 (Build 19044)" {
+		t.Fatalf("Win10 21H2 label = %q", got)
+	}
+	if got := WindowsVersionLabel(19045, "22H2"); got != "Windows 10 22H2 (Build 19045)" {
+		t.Fatalf("Win10 22H2 label = %q", got)
+	}
+	if got := WindowsVersionLabel(22631, "23H2"); got != "Windows 11 23H2 (Build 22631)" {
+		t.Fatalf("Win11 23H2 label = %q", got)
+	}
+	if got := WindowsVersionLabel(0, ""); got != "" {
+		t.Fatalf("zero build label = %q", got)
+	}
+
+	boolPtr := func(v bool) *bool { return &v }
+	psFound := func(string) (string, error) { return "powershell.exe", nil }
+
+	// 3. 跨环境诊断矩阵：Win10 21H2 / Win10 22H2+WSL1 / Win11 23H2+WSL2 / Win11 24H2 正常 / 探针异常
+	t.Run("Win10 21H2 Native 专注助手+缺快捷方式+urgent降级", func(t *testing.T) {
+		diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+			GOOS:             "windows",
+			LookPath:         psFound,
+			UrgentConfigured: true,
+			ProbeReport: func(context.Context, string) (DesktopProbeReport, error) {
+				return DesktopProbeReport{
+					OSBuild:            19044,
+					OSDisplayVersion:   "21H2",
+					QuietHoursProfile:  1,
+					NotificationState:  5,
+					GlobalToastEnabled: boolPtr(true),
+					MissingShortcuts:   []string{"Claude Notify", "Codex Notify"},
+				}, nil
+			},
+		})
+		if !diag.Available || diag.UrgentSupported() || diag.FocusAssist != "priority_only" || diag.OSVersionLabel != "Windows 10 21H2 (Build 19044)" {
+			t.Fatalf("unexpected Win10 21H2 diag: %+v", diag)
+		}
+		if got := diag.Summary(); got != "windows · Windows 10 21H2 (Build 19044) · 专注助手=仅优先通知" {
+			t.Fatalf("Win10 Summary() = %q", got)
+		}
+		joined := strings.Join(diag.Warnings, "\n")
+		for _, want := range []string{"专注助手", "不支持 Windows 11 scenario=\"urgent\"", "Windows 10 需要这些快捷方式", "Claude Notify、Codex Notify"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing warning %q in:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("Win10 22H2 WSL1 全局通知关+单应用禁用", func(t *testing.T) {
+		diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+			GOOS:       "linux",
+			IsWSL:      func() bool { return true },
+			WSLVersion: func() int { return 1 },
+			LookPath:   psFound,
+			ProbeReport: func(context.Context, string) (DesktopProbeReport, error) {
+				return DesktopProbeReport{
+					OSBuild:            19045,
+					OSDisplayVersion:   "22H2",
+					QuietHoursProfile:  0,
+					NotificationState:  5,
+					GlobalToastEnabled: boolPtr(false),
+					DisabledApps:       []string{"AgentNotify.Desktop.Claude"},
+				}, nil
+			},
+		})
+		if !diag.Available || diag.Platform != "wsl" || diag.WSLVersion != 1 || diag.FocusAssist != "off" {
+			t.Fatalf("unexpected Win10 WSL1 diag: %+v", diag)
+		}
+		joined := strings.Join(diag.Warnings, "\n")
+		for _, want := range []string{"全局通知已关闭", "AgentNotify.Desktop.Claude", "WSL1"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing warning %q in:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("Win11 23H2 WSL2 勿扰仅闹钟+全屏状态+urgent不降级", func(t *testing.T) {
+		diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+			GOOS:             "linux",
+			IsWSL:            func() bool { return true },
+			WSLVersion:       func() int { return 2 },
+			LookPath:         psFound,
+			UrgentConfigured: true,
+			ProbeReport: func(context.Context, string) (DesktopProbeReport, error) {
+				return DesktopProbeReport{
+					OSBuild:            22631,
+					OSDisplayVersion:   "23H2",
+					QuietHoursProfile:  2,
+					NotificationState:  3,
+					GlobalToastEnabled: boolPtr(true),
+				}, nil
+			},
+		})
+		if !diag.Available || !diag.UrgentSupported() || diag.WSLVersion != 2 || diag.FocusAssist != "alarms_only" {
+			t.Fatalf("unexpected Win11 WSL2 diag: %+v", diag)
+		}
+		joined := strings.Join(diag.Warnings, "\n")
+		for _, want := range []string{"勿扰模式当前已开启（仅闹钟）", "全屏应用"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing warning %q in:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, "自动降级") {
+			t.Fatalf("Win11 should not warn about urgent downgrade:\n%s", joined)
+		}
+	})
+
+	t.Run("Win11 24H2 WSL2 健康环境无告警", func(t *testing.T) {
+		diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+			GOOS:             "linux",
+			IsWSL:            func() bool { return true },
+			WSLVersion:       func() int { return 2 },
+			LookPath:         psFound,
+			UrgentConfigured: true,
+			ProbeReport: func(context.Context, string) (DesktopProbeReport, error) {
+				return DesktopProbeReport{
+					OSBuild:            26100,
+					OSDisplayVersion:   "24H2",
+					QuietHoursProfile:  0,
+					NotificationState:  5,
+					GlobalToastEnabled: boolPtr(true),
+				}, nil
+			},
+		})
+		if !diag.Available || len(diag.Warnings) != 0 {
+			t.Fatalf("healthy Win11 should have no warnings: %+v", diag)
+		}
+	})
+
+	t.Run("探针失败降级为友好提示", func(t *testing.T) {
+		diag := DiagnoseDesktopWith(context.Background(), DesktopEnv{
+			GOOS:     "windows",
+			LookPath: psFound,
+			ProbeReport: func(context.Context, string) (DesktopProbeReport, error) {
+				return DesktopProbeReport{}, errors.New("probe timeout")
+			},
+		})
+		if !diag.Available || len(diag.Warnings) != 1 || !strings.Contains(diag.Warnings[0], "未能读取 Windows 勿扰与通知状态") {
+			t.Fatalf("unexpected probe failure diag: %+v", diag)
+		}
+	})
 }
 
 type fakeFileInfo struct{ dir bool }
@@ -409,6 +772,39 @@ func TestToastContractMatchesMagpiePlugin(t *testing.T) {
 	for name, hash := range goIcons {
 		if jsIcons[name] != hash {
 			t.Fatalf("icon %s sha256 mismatch: go=%x js=%x", name, hash, jsIcons[name])
+		}
+	}
+
+	// 校验每个可订阅事件的过期时长与 urgent 资格与 magpie-plugin/page/events-schema.js 保持一致
+	eventsJSBytes, err := os.ReadFile(filepath.Join("..", "..", "magpie-plugin", "page", "events-schema.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsJS := string(eventsJSBytes)
+	for _, spec := range config.EventCatalog() {
+		if !spec.Subscribable {
+			continue
+		}
+		needle := `id: "` + spec.ID + `"`
+		idx := strings.Index(eventsJS, needle)
+		if idx < 0 {
+			t.Fatalf("magpie-plugin/page/events-schema.js missing event %q", spec.ID)
+		}
+		blockEnd := strings.Index(eventsJS[idx:], "toastUrgentEligible:")
+		if blockEnd < 0 {
+			t.Fatalf("events-schema.js missing toastUrgentEligible for %q", spec.ID)
+		}
+		block := eventsJS[idx : idx+blockEnd+30]
+		wantExp := "toastExpirationSeconds: " + strconv.Itoa(spec.ToastExpirationSeconds)
+		if !strings.Contains(block, wantExp) {
+			t.Fatalf("event %q expiration mismatch in events-schema.js: want %q in %s", spec.ID, wantExp, block)
+		}
+		wantUrg := "toastUrgentEligible: false"
+		if spec.ToastUrgentEligible {
+			wantUrg = "toastUrgentEligible: true"
+		}
+		if !strings.Contains(block, wantUrg) {
+			t.Fatalf("event %q urgent mismatch in events-schema.js: want %q in %s", spec.ID, wantUrg, block)
 		}
 	}
 }

@@ -5,8 +5,10 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import eventSchemaModule from "./page/events-schema.js"
+import agentSchemaModule from "./page/agents-schema.js"
 
 const { EVENT_EMOJI, EVENT_NOTIFY_LABELS, TIMED_EVENTS } = eventSchemaModule
+const { AGENT_NAMES, normalizeAgentId } = agentSchemaModule
 
 const words = {
   zh: {
@@ -29,21 +31,13 @@ const words = {
 
 const emoji = EVENT_EMOJI
 
-const names = {
-  claude: "Claude Code", "claude-desktop": "Claude Desktop", codex: "Codex", omo: "Oh My OpenCode", gemini: "Gemini CLI",
-  opencode: "OpenCode", qwen: "Qwen Code", crush: "Crush", goose: "Goose", cursor: "Cursor", kimi: "Kimi Code", pi: "Pi", droid: "Droid",
-}
-
 // 回合有起止的事件才显示用时
 const TIMED = new Set(TIMED_EVENTS)
 
-export const agentId = (agent) => {
-  const a = String(agent ?? "").trim().toLowerCase()
-  return a === "claude_code" ? "claude" : a
-}
+export const agentId = normalizeAgentId
 export const agentName = (agent) => {
   const a = agentId(agent)
-  return names[a] ?? (a ? a[0].toUpperCase() + a.slice(1) : "Agent")
+  return AGENT_NAMES[a] ?? (a ? a[0].toUpperCase() + a.slice(1) : "Agent")
 }
 
 export function duration(ms, w) {

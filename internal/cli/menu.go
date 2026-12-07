@@ -59,12 +59,25 @@ func testChannelOptions() []PromptOption {
 	return opts
 }
 
+func channelBannerLine() string {
+	catalog := config.ChannelCatalog()
+	parts := make([]string, 0, len(catalog))
+	for _, spec := range catalog {
+		if spec.ID == "system" {
+			parts = append(parts, "Windows / WSL")
+		} else {
+			parts = append(parts, spec.ShortLabel)
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func runMenu(ctx context.Context, s Streams, path string) error {
 	p, err := newPrompter(s)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(s.Stdout, "\nAgent Notify %s\n%s\n企业微信 · Windows / WSL 通知\n\n", Version, agentBannerLine())
+	fmt.Fprintf(s.Stdout, "\nAgent Notify %s\n%s\n%s\n\n", Version, agentBannerLine(), channelBannerLine())
 	for {
 		choice, err := p.Select("请选择操作", []PromptOption{
 			{Label: "配置 Agent 和通知", Value: "setup"},
@@ -105,7 +118,7 @@ func runMenu(ctx context.Context, s Streams, path string) error {
 			if err == nil && ch == "magpie" {
 				err = forwardTest(ctx, s, path, id)
 			} else if err == nil {
-				err = deliver(ctx, s, path, id, ch, "Agent Notify 测试", "这是一条测试通知。")
+				err = deliver(ctx, s, path, id, ch, "test", "Agent Notify 测试", "这是一条测试通知。")
 			}
 		case "behavior":
 			err = runBehavior(path, p)
@@ -193,28 +206,8 @@ func runSetup(s Streams, path string, p Prompter) error {
 	if err := config.ApplyChannelSelection(&selected, channels); err != nil {
 		return err
 	}
-	if selected.WechatWork.Enabled {
-		wecomSpec, _ := config.LookupChannel("wechat-work")
-		webhook := strings.TrimSpace(os.Getenv(wecomSpec.EnvVar))
-		if webhook == "" && selected.WechatWork.WebhookURL != "" {
-			keep, err := p.Confirm("已有企业微信 Webhook，继续使用？", true)
-			if err != nil {
-				return err
-			}
-			if keep {
-				webhook = selected.WechatWork.WebhookURL
-			}
-		}
-		if webhook == "" {
-			webhook, err = secretInput(p, "企业微信机器人 Webhook（输入隐藏）")
-			if err != nil {
-				return err
-			}
-		}
-		selected.WechatWork.WebhookURL = strings.TrimSpace(webhook)
-		if err := config.ValidateWebhook(selected.WechatWork.WebhookURL); err != nil {
-			return err
-		}
+	if err := configureSelectedChannels(p, &selected); err != nil {
+		return err
 	}
 	opts := []PromptOption{}
 	for _, event := range config.Events(id) {
@@ -239,6 +232,97 @@ func secretInput(p Prompter, message string) (string, error) {
 		return secret.Password(message)
 	}
 	return p.Input(message, "")
+}
+
+func promptSecretOrKeep(p Prompter, existing, keepLabel, promptLabel string, optional bool) (string, error) {
+	if existing != "" {
+		keep, err := p.Confirm(keepLabel, true)
+		if err != nil {
+			return "", err
+		}
+		if keep {
+			return existing, nil
+		}
+	}
+	val, err := secretInput(p, promptLabel)
+	if err != nil {
+		return "", err
+	}
+	val = strings.TrimSpace(val)
+	if val == "" && optional {
+		return "", nil
+	}
+	return val, nil
+}
+
+// configureSelectedChannels 依据 config.ChannelCatalog() 声明式字段表逐项提示配置，
+// 仅对已启用渠道注入非空环境变量并交互补充，新增渠道无需修改此处。
+func configureSelectedChannels(p Prompter, selected *config.ChannelsConfig) error {
+	config.ApplyChannelEnv(selected, os.Getenv)
+
+	for _, spec := range config.ChannelCatalog() {
+		if spec.IsEnabled == nil || !spec.IsEnabled(*selected) {
+			continue
+		}
+		for _, field := range spec.Fields {
+			if field.EnvVar != "" && strings.TrimSpace(os.Getenv(field.EnvVar)) != "" {
+				continue
+			}
+			switch field.Kind {
+			case config.ChannelFieldBool:
+				if field.GetBool == nil || field.SetBool == nil {
+					continue
+				}
+				yes, err := p.Confirm(field.Prompt, field.GetBool(*selected))
+				if err != nil {
+					return err
+				}
+				field.SetBool(selected, yes)
+			case config.ChannelFieldSecret:
+				if field.Get == nil || field.Set == nil {
+					continue
+				}
+				val, err := promptSecretOrKeep(p, field.Get(*selected), field.KeepPrompt, field.Prompt, field.Optional)
+				if err != nil {
+					return err
+				}
+				field.Set(selected, val)
+			case config.ChannelFieldSelect:
+				if field.Get == nil || field.Set == nil {
+					continue
+				}
+				opts := make([]PromptOption, len(field.Options))
+				for i, o := range field.Options {
+					opts[i] = PromptOption{Label: o.Label, Value: o.Value}
+				}
+				cur := field.Get(*selected)
+				if cur == "" {
+					cur = field.Default
+				}
+				val, err := p.Select(field.Prompt, opts, cur)
+				if err != nil {
+					return err
+				}
+				field.Set(selected, strings.TrimSpace(val))
+			case config.ChannelFieldText:
+				if field.Get == nil || field.Set == nil {
+					continue
+				}
+				val, err := p.Input(field.Prompt, field.Get(*selected))
+				if err != nil {
+					return err
+				}
+				field.Set(selected, strings.TrimSpace(val))
+			}
+		}
+		if spec.Validate != nil {
+			if err := spec.Validate(*selected); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 func runBehavior(path string, p Prompter) error {
 	cfg, err := config.Load(path)

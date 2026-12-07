@@ -104,6 +104,85 @@ func TestSettingsPathForAllAgents(t *testing.T) {
 			t.Fatal("invalid scope should fail")
 		}
 	})
+
+	t.Run("zcode", func(t *testing.T) {
+		t.Setenv("ZCODE_CONFIG_DIR", "")
+		ag, _ := Get("zcode")
+		home, _ := os.UserHomeDir()
+		if got, err := ag.SettingsPath("user"); err != nil || got != filepath.Join(home, ".zcode", "cli", "config.json") {
+			t.Fatalf("user path = (%q, %v)", got, err)
+		}
+		t.Setenv("ZCODE_CONFIG_DIR", filepath.Join(t.TempDir(), "zcode-custom"))
+		if got, err := ag.SettingsPath("user"); err != nil || !strings.HasSuffix(filepath.ToSlash(got), "/zcode-custom/config.json") {
+			t.Fatalf("env override path = (%q, %v)", got, err)
+		}
+		if got, err := ag.SettingsPath("project"); err != nil || got != filepath.Join(".zcode", "cli", "config.json") {
+			t.Fatalf("project path = (%q, %v)", got, err)
+		}
+		if _, err := ag.SettingsPath("invalid"); err == nil {
+			t.Fatal("invalid scope should fail")
+		}
+	})
+
+	t.Run("grok", func(t *testing.T) {
+		t.Setenv("GROK_CONFIG_DIR", "")
+		ag, _ := Get("grok")
+		home, _ := os.UserHomeDir()
+		if got, err := ag.SettingsPath("user"); err != nil || got != filepath.Join(home, ".grok", "hooks", "agent-notify.json") {
+			t.Fatalf("user path = (%q, %v)", got, err)
+		}
+		t.Setenv("GROK_CONFIG_DIR", filepath.Join(t.TempDir(), "grok-custom"))
+		if got, err := ag.SettingsPath("user"); err != nil || !strings.HasSuffix(filepath.ToSlash(got), "/grok-custom/hooks/agent-notify.json") {
+			t.Fatalf("env override path = (%q, %v)", got, err)
+		}
+		if got, err := ag.SettingsPath("project"); err != nil || got != filepath.Join(".grok", "hooks", "agent-notify.json") {
+			t.Fatalf("project path = (%q, %v)", got, err)
+		}
+		if _, err := ag.SettingsPath("invalid"); err == nil {
+			t.Fatal("invalid scope should fail")
+		}
+	})
+
+	t.Run("droid", func(t *testing.T) {
+		t.Setenv("FACTORY_HOME", "")
+		ag, _ := Get("droid")
+		home, _ := os.UserHomeDir()
+		if got, err := ag.SettingsPath("user"); err != nil || got != filepath.Join(home, ".factory", "hooks.json") {
+			t.Fatalf("user path = (%q, %v)", got, err)
+		}
+		t.Setenv("FACTORY_HOME", filepath.Join(t.TempDir(), "factory-custom"))
+		if got, err := ag.SettingsPath("user"); err != nil || !strings.HasSuffix(filepath.ToSlash(got), "/factory-custom/hooks.json") {
+			t.Fatalf("env override path = (%q, %v)", got, err)
+		}
+		if got, err := ag.SettingsPath("project"); err != nil || got != filepath.Join(".factory", "hooks.json") {
+			t.Fatalf("project path = (%q, %v)", got, err)
+		}
+		if _, err := ag.SettingsPath("invalid"); err == nil {
+			t.Fatal("invalid scope should fail")
+		}
+	})
+
+	t.Run("antigravity and alias agy", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_CONFIG_DIR", "")
+		ag, err := Get("agy")
+		if err != nil || ag.ID() != "antigravity" {
+			t.Fatalf("Get(agy) = (%v, %v)", ag, err)
+		}
+		home, _ := os.UserHomeDir()
+		if got, err := ag.SettingsPath("user"); err != nil || got != filepath.Join(home, ".gemini", "config", "hooks.json") {
+			t.Fatalf("user path = (%q, %v)", got, err)
+		}
+		t.Setenv("ANTIGRAVITY_CONFIG_DIR", filepath.Join(t.TempDir(), "agy-custom"))
+		if got, err := ag.SettingsPath("user"); err != nil || !strings.HasSuffix(filepath.ToSlash(got), "/agy-custom/hooks.json") {
+			t.Fatalf("env override path = (%q, %v)", got, err)
+		}
+		if got, err := ag.SettingsPath("project"); err != nil || got != filepath.Join(".agents", "hooks.json") {
+			t.Fatalf("project path = (%q, %v)", got, err)
+		}
+		if _, err := ag.SettingsPath("invalid"); err == nil {
+			t.Fatal("invalid scope should fail")
+		}
+	})
 }
 
 func TestInstallLifecycleAndParseHook(t *testing.T) {
@@ -136,6 +215,34 @@ func TestInstallLifecycleAndParseHook(t *testing.T) {
 			payload:   `{"event":"run_completed","session_id":"s3","cwd":"/w/demo","body":"完成"}`,
 			wantEvent: "run_completed",
 			wantAgent: "omo",
+		},
+		{
+			id:        "zcode",
+			relFile:   filepath.Join(".zcode", "cli", "config.json"),
+			payload:   `{"hookEventName":"Stop","sessionId":"s4","cwd":"/w/demo","last_assistant_message":"ok"}`,
+			wantEvent: "run_completed",
+			wantAgent: "zcode",
+		},
+		{
+			id:        "grok",
+			relFile:   filepath.Join(".grok", "hooks", "agent-notify.json"),
+			payload:   `{"hookEventName":"stop_failure","sessionId":"s5","cwd":"/w/demo","errorMessage":"boom"}`,
+			wantEvent: "run_failed",
+			wantAgent: "grok",
+		},
+		{
+			id:        "droid",
+			relFile:   filepath.Join(".factory", "hooks.json"),
+			payload:   `{"hook_event_name":"SubagentStop","session_id":"s6","cwd":"/w/demo","task_name":"review"}`,
+			wantEvent: "subagent_completed",
+			wantAgent: "droid",
+		},
+		{
+			id:        "antigravity",
+			relFile:   filepath.Join(".agents", "hooks.json"),
+			payload:   `{"hookEventName":"Stop","conversationId":"s7","cwd":"/w/demo","terminationReason":"NO_TOOL_CALL"}`,
+			wantEvent: "run_completed",
+			wantAgent: "antigravity",
 		},
 	}
 

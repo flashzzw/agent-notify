@@ -40,7 +40,7 @@ type channelFactory func(config.ChannelsConfig, buildOptions) (Sender, error)
 // channelFactories 是 Go 独立模式渠道运行时构造的唯一注册表，
 // 与 config.ChannelCatalog() 严格 1:1 对齐（由单测强制守卫）。
 var channelFactories = map[string]channelFactory{
-	"system": func(_ config.ChannelsConfig, opts buildOptions) (Sender, error) {
+	"system": func(cfg config.ChannelsConfig, opts buildOptions) (Sender, error) {
 		if opts.systemSender != nil {
 			return opts.systemSender()
 		}
@@ -53,13 +53,43 @@ var channelFactories = map[string]channelFactory{
 		if !diag.Available {
 			return nil, diag.Err
 		}
-		return NewWindowsSender(opts.systemRunner), nil
+		return NewWindowsSenderWithUrgent(opts.systemRunner, cfg.System.Urgent), nil
 	},
 	"wechat-work": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
 		if err := config.ValidateWebhook(cfg.WechatWork.WebhookURL); err != nil {
 			return nil, err
 		}
 		return NewWechatWorkSender(cfg.WechatWork.WebhookURL), nil
+	},
+	"ntfy": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
+		if err := config.ValidateNtfy(cfg.Ntfy); err != nil {
+			return nil, err
+		}
+		return NewNtfySender(cfg.Ntfy), nil
+	},
+	"bark": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
+		if err := config.ValidateBark(cfg.Bark); err != nil {
+			return nil, err
+		}
+		return NewBarkSender(cfg.Bark), nil
+	},
+	"dingtalk": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
+		if err := config.ValidateDingTalk(cfg.DingTalk); err != nil {
+			return nil, err
+		}
+		return NewDingTalkSender(cfg.DingTalk), nil
+	},
+	"slack": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
+		if err := config.ValidateSlack(cfg.Slack.WebhookURL); err != nil {
+			return nil, err
+		}
+		return NewSlackSender(cfg.Slack.WebhookURL), nil
+	},
+	"webhook": func(cfg config.ChannelsConfig, _ buildOptions) (Sender, error) {
+		if err := config.ValidateCustomWebhook(cfg.Webhook); err != nil {
+			return nil, err
+		}
+		return NewWebhookSender(cfg.Webhook), nil
 	},
 }
 

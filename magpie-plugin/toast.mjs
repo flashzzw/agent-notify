@@ -6,6 +6,12 @@ import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { cut, originLabel } from "./message.mjs"
+import eventSchemaModule from "./page/events-schema.js"
+import agentSchemaModule from "./page/agents-schema.js"
+
+const { EVENT_TOAST_EXPIRATION, URGENT_EVENTS } = eventSchemaModule
+const { TOAST_IDENTITIES, normalizeAgentId } = agentSchemaModule
+const URGENT_SET = new Set(URGENT_EVENTS)
 
 const WSL_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 const TIMEOUT = 10_000
@@ -19,14 +25,9 @@ const esc = (s) => String(s).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&g
 // XML 1.0 不允许的控制字符与非字符会让整条通知 LoadXml 失败
 const clean = (s) => String(s ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
 
-const identities = {
-  claude: { suffix: ".Claude", name: "Claude Notify", icon: "claude.png" },
-  codex: { suffix: ".Codex", name: "Codex Notify", icon: "codex.png" },
-  omo: { suffix: ".OMO", name: "OMO Notify", icon: "omo.png" },
-}
 const icons = new Map()
 function identity(agent) {
-  const id = identities[agent]
+  const id = TOAST_IDENTITIES[normalizeAgentId(agent)]
   const out = { AppID: `AgentNotify.Desktop${id?.suffix ?? ""}`, DisplayName: id?.name ?? "Agent Notify" }
   if (!id) return out
   if (!icons.has(id.icon)) {
@@ -39,19 +40,22 @@ function identity(agent) {
   return icon ? { ...out, IconFile: icon.file, Icon: icon.data } : out
 }
 
-// 当前所有事件保持等价默认值（长驻、5 分钟过期、系统默认音）；
-// 0.2.x 可直接在此按事件细化过期时长或 Win11 urgent scenario，无需修改 toast.ps1。
-export function policyForEvent(_kind) {
+// 按事件语义细化过期时长（等待授权/等待输入/账号提醒 30 分钟，失败 15 分钟，完成 5 分钟，
+// 中断/子代理/测试更短）；Win11 scenario="urgent" 默认关闭（opt-in），仅对高优阻塞/失败事件生效，
+// Windows 10 上由 toast.ps1 按 OS Build 自动降级为标准通知。
+export function policyForEvent(kind, { urgent = false } = {}) {
+  const expirationSeconds = EVENT_TOAST_EXPIRATION[kind] ?? DEFAULT_EXPIRATION_SECONDS
+  const scenario = urgent === true && URGENT_SET.has(kind) ? "urgent" : ""
   return {
     duration: DEFAULT_DURATION,
-    scenario: "",
-    expirationSeconds: DEFAULT_EXPIRATION_SECONDS,
+    scenario,
+    expirationSeconds,
     audioSrc: DEFAULT_AUDIO_SRC,
   }
 }
 
-function normalizePolicy(kind, override) {
-  const base = policyForEvent(kind)
+function normalizePolicy(kind, urgent, override) {
+  const base = policyForEvent(kind, { urgent })
   if (!override || typeof override !== "object") return base
   const duration = typeof override.duration === "string" && override.duration.trim() ? override.duration.trim() : base.duration
   const scenario = typeof override.scenario === "string" && override.scenario.trim() ? override.scenario.trim() : base.scenario
@@ -64,9 +68,9 @@ function normalizePolicy(kind, override) {
 
 // buildRequest 依据 Agent 身份、事件策略与归一化文本构造发往 toast.ps1 的结构化请求。
 // 正文只有文字：Agent 图标只作为通知身份小图标显示在顶部来源名旁，不在正文前再放一张大图。
-export function buildRequest({ agent, kind, title, body, attribution, policy } = {}) {
+export function buildRequest({ agent, kind, title, body, attribution, urgent = false, policy } = {}) {
   const id = identity(agent)
-  const p = normalizePolicy(kind, policy)
+  const p = normalizePolicy(kind, urgent, policy)
   const attr = cut(clean(attribution).trim(), 60)
   const scenarioAttr = p.scenario ? ` scenario="${esc(clean(p.scenario))}"` : ""
   let xml = `<toast duration="${esc(clean(p.duration))}"${scenarioAttr}><visual><binding template="ToastGeneric">`
@@ -77,7 +81,7 @@ export function buildRequest({ agent, kind, title, body, attribution, policy } =
 }
 
 // m: build() 的结果。Toast 自带时间，插件端底部一行放项目和来源。
-export function request(m) {
+export function request(m, config = {}) {
   const origin = originLabel(m.origin)
   const attribution = [m.project, origin].filter(Boolean).join(" · ")
   return buildRequest({
@@ -86,6 +90,7 @@ export function request(m) {
     title: m.title,
     body: m.body,
     attribution,
+    urgent: config?.urgent === true,
   })
 }
 
@@ -112,10 +117,10 @@ let run = spawnRun
 // 测试用：换掉起进程的那一步；不传参数恢复
 export const setRunner = (fn) => { run = fn ?? spawnRun }
 
-export async function send(m) {
+export async function send(m, config = {}) {
   const file = powershell()
   if (!file) return { ok: false, error: "Windows PowerShell not found (Windows or WSL interop required)" }
-  const input = Buffer.from(JSON.stringify(request(m)), "utf8").toString("base64")
+  const input = Buffer.from(JSON.stringify(request(m, config)), "utf8").toString("base64")
   const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64")
   return run(file, ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded], input)
 }

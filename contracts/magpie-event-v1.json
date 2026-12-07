@@ -38,7 +38,9 @@
   ],
   "hookReportsFailureAgents": [
     "claude",
-    "omo"
+    "omo",
+    "grok",
+    "antigravity"
   ],
   "validCases": [
     {
@@ -161,6 +163,39 @@
         "model": "",
         "tool": "",
         "text": "这是一条测试通知。"
+      }
+    },
+    {
+      "name": "antigravity alias run_failed with model and error text",
+      "input": {
+        "agent": "agy",
+        "event": "run_failed",
+        "session": "conv-1",
+        "cwd": "/workspace/app",
+        "origin": "wsl:Ubuntu-24.04",
+        "detail": "rate limit exceeded",
+        "model": "gemini-3.6-flash-medium"
+      },
+      "wire": {
+        "v": 1,
+        "agent": "antigravity",
+        "event": "run_failed",
+        "session": "conv-1",
+        "cwd": "/workspace/app",
+        "origin": "wsl:Ubuntu-24.04",
+        "text": "rate limit exceeded",
+        "model": "gemini-3.6-flash-medium"
+      },
+      "expectedParsed": {
+        "source": "hook",
+        "agent": "antigravity",
+        "kind": "run_failed",
+        "session": "conv-1",
+        "cwd": "/workspace/app",
+        "origin": "wsl:Ubuntu-24.04",
+        "model": "gemini-3.6-flash-medium",
+        "tool": "",
+        "text": "rate limit exceeded"
       }
     }
   ],

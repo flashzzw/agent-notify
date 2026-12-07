@@ -52,16 +52,58 @@ type AgentNotifyConfig struct {
 type ChannelsConfig struct {
 	System     SystemChannelConfig     `yaml:"system"`
 	WechatWork WechatWorkChannelConfig `yaml:"wechat_work"`
+	Ntfy       NtfyChannelConfig       `yaml:"ntfy,omitempty"`
+	Bark       BarkChannelConfig       `yaml:"bark,omitempty"`
+	DingTalk   DingTalkChannelConfig   `yaml:"dingtalk,omitempty"`
+	Slack      SlackChannelConfig      `yaml:"slack,omitempty"`
+	Webhook    WebhookChannelConfig    `yaml:"webhook,omitempty"`
 	Extra      map[string]any          `yaml:",inline"`
 }
 
 type SystemChannelConfig struct {
 	Enabled bool `yaml:"enabled"`
+	// Urgent 为 Win11 高优事件（等待授权/等待输入/运行失败）开启 scenario="urgent"（opt-in，默认关闭）；
+	// Windows 10 上会在 toast.ps1 中按 OS Build 自动降级为标准通知。
+	Urgent bool `yaml:"urgent,omitempty"`
 }
 
 type WechatWorkChannelConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	WebhookURL string `yaml:"webhook_url,omitempty"`
+}
+
+type NtfyChannelConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Topic    string `yaml:"topic,omitempty"`
+	Server   string `yaml:"server,omitempty"`
+	Token    string `yaml:"token,omitempty"`
+	Priority string `yaml:"priority,omitempty"`
+}
+
+type BarkChannelConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	DeviceKey string `yaml:"device_key,omitempty"`
+	Server    string `yaml:"server,omitempty"`
+	Group     string `yaml:"group,omitempty"`
+	Sound     string `yaml:"sound,omitempty"`
+}
+
+type DingTalkChannelConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	WebhookURL string `yaml:"webhook_url,omitempty"`
+	Secret     string `yaml:"secret,omitempty"`
+}
+
+type SlackChannelConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	WebhookURL string `yaml:"webhook_url,omitempty"`
+}
+
+type WebhookChannelConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	URL         string `yaml:"url,omitempty"`
+	HeaderName  string `yaml:"header_name,omitempty"`
+	HeaderValue string `yaml:"header_value,omitempty"`
 }
 
 type BehaviorConfig struct {
@@ -386,7 +428,7 @@ func (c Config) Redacted() ([]byte, error) {
 			for i := 0; i < len(n.Content); i += 2 {
 				key, val := n.Content[i], n.Content[i+1]
 				k := strings.ToLower(key.Value)
-				if strings.Contains(k, "url") || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "key") {
+				if isSensitiveConfigKey(k) {
 					if val.Kind != yaml.ScalarNode || val.Value != "" {
 						*val = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "[已隐藏]"}
 					}
@@ -402,4 +444,13 @@ func (c Config) Redacted() ([]byte, error) {
 	}
 	walk(&node)
 	return yaml.Marshal(&node)
+}
+
+func isSensitiveConfigKey(lowerKey string) bool {
+	for _, needle := range []string{"url", "token", "secret", "key", "header_value", "password", "auth"} {
+		if strings.Contains(lowerKey, needle) {
+			return true
+		}
+	}
+	return false
 }

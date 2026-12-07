@@ -19,10 +19,26 @@ var claudeIcon []byte
 //go:embed icons/omo.png
 var omoIcon []byte
 
+//go:embed icons/zcode.png
+var zcodeIcon []byte
+
+//go:embed icons/grok.png
+var grokIcon []byte
+
+//go:embed icons/droid.png
+var droidIcon []byte
+
+//go:embed icons/antigravity.png
+var antigravityIcon []byte
+
 var embeddedAgentIcons = map[string][]byte{
-	"claude": claudeIcon,
-	"codex":  codexIcon,
-	"omo":    omoIcon,
+	"claude":      claudeIcon,
+	"codex":       codexIcon,
+	"omo":         omoIcon,
+	"zcode":       zcodeIcon,
+	"grok":        grokIcon,
+	"droid":       droidIcon,
+	"antigravity": antigravityIcon,
 }
 
 type desktopIdentity struct {

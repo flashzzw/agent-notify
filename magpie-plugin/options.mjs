@@ -3,6 +3,7 @@
 // 渠道与事件默认值、归一化与校验规则全部来自共享 schema（page/{channels,events}-schema.js）。
 import channelSchemaModule from "./page/channels-schema.js"
 import eventSchemaModule from "./page/events-schema.js"
+import agentSchemaModule from "./page/agents-schema.js"
 
 const {
   CHANNEL_SCHEMAS,
@@ -13,6 +14,7 @@ const {
 } = channelSchemaModule
 
 const { EVENTS, DEFAULT_EVENTS } = eventSchemaModule
+const { normalizeAgentId } = agentSchemaModule
 
 export { EVENTS }
 
@@ -54,7 +56,7 @@ export function options(raw) {
     lang: r.lang === "en" ? "en" : "zh",
     channels: normalizeChannels(r.channels),
     events: (list(r.events) ?? defaults.events).filter((e) => EVENTS.includes(e)),
-    agents: list(r.agents) ?? [],
+    agents: [...new Set((list(r.agents) ?? []).map(normalizeAgentId).filter(Boolean))],
     minSeconds: num(r.minSeconds, defaults.minSeconds, 0, 24 * 3600),
     cooldownSeconds: num(r.cooldownSeconds, defaults.cooldownSeconds, 0, 3600),
     dedupeSeconds: num(r.dedupeSeconds, defaults.dedupeSeconds, 0, 3600),

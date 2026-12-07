@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/flashzzw/agent-notify/internal/agenthooks"
 	"github.com/flashzzw/agent-notify/internal/agents"
 	"github.com/flashzzw/agent-notify/internal/app"
+	"github.com/flashzzw/agent-notify/internal/common"
 	"github.com/flashzzw/agent-notify/internal/config"
 	"github.com/flashzzw/agent-notify/internal/magpieforward"
 	"github.com/flashzzw/agent-notify/internal/notify"
@@ -40,7 +42,7 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 	if path == "" {
 		path, _ = config.DefaultPath()
 	}
-	root := &cobra.Command{Use: "agent-notify", Short: "Claude / Codex / OMO → 企业微信与 Windows 通知", Version: Version, SilenceUsage: true, SilenceErrors: true}
+	root := &cobra.Command{Use: "agent-notify", Short: "多 Agent → Windows 与多渠道通知", Version: Version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetContext(ctx)
 	root.SetIn(s.Stdin)
@@ -160,18 +162,35 @@ func NewRootCmd(ctx context.Context, s Streams) *cobra.Command {
 		ag := ag
 		hook := &cobra.Command{Use: "handle-" + ag.ID() + "-hook", Hidden: true, Args: cobra.NoArgs, Aliases: ag.Spec.HookAliases}
 		hook.RunE = func(cmd *cobra.Command, args []string) error {
+			stdin := s.Stdin
+			var readErr error
+			if ag.HasHookReply() {
+				// 要求 JSON stdout 响应的 Agent（如 Antigravity）必须在任何早退或错误路径下
+				// 都输出合法放行 JSON，避免触发 Agent 侧解析报错或阻断工具调用。
+				// 上限与 common.DecodeHookPayload 共用 MaxHookPayloadBytes，避免提前截断合法载荷。
+				var raw []byte
+				raw, readErr = io.ReadAll(io.LimitReader(s.Stdin, common.MaxHookPayloadBytes+1))
+				defer func() {
+					_, _ = io.WriteString(s.Stdout, ag.HookReply(raw))
+				}()
+				stdin = bytes.NewReader(raw)
+			}
 			p, err := absolutePath()
 			if err != nil {
 				return nil
 			}
 			logPath := filepath.Join(filepath.Dir(p), "agent-notify.log")
+			if readErr != nil {
+				_ = state.AppendLog(logPath, "hook read error: "+readErr.Error())
+				return nil
+			}
 			cfg, err := config.Load(p)
 			if err != nil {
 				_ = state.AppendLog(logPath, "hook config error: "+err.Error())
 				return nil
 			}
 			statePath := filepath.Join(filepath.Dir(p), "state.json")
-			if err := agenthooks.Handle(cmd.Context(), cfg, statePath, logPath, s.Stdin, ag.ParseHook); err != nil {
+			if err := agenthooks.Handle(cmd.Context(), cfg, statePath, logPath, stdin, ag.ParseHook); err != nil {
 				_ = state.AppendLog(logPath, "hook error: "+err.Error())
 			}
 			// Notification failures must not fail the Agent's tool or approval.
@@ -187,7 +206,7 @@ type pathFunc func() (string, error)
 func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 	var agent, scope, settings, binaryPath string
 	var channels, events []string
-	var magpie bool
+	var magpie, systemUrgent bool
 	cmd := &cobra.Command{Use: "install", Short: "使用命令参数配置并安装接入", Args: cobra.NoArgs}
 	cmd.Flags().StringVar(&agent, "agent", "claude", config.AgentListText("、"))
 	cmd.Flags().StringVar(&scope, "scope", "user", "user 或 project")
@@ -196,6 +215,7 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 	cmd.Flags().StringSliceVar(&channels, "channels", nil, config.ChannelListText(",")+"（留空沿用原配置）")
 	cmd.Flags().StringSliceVar(&events, "events", nil, "逗号分隔的通知事件（留空沿用原配置）")
 	cmd.Flags().BoolVar(&magpie, "magpie", false, "把事件转发给 magpie 插件发送（--magpie=false 关闭；省略时沿用原配置）")
+	cmd.Flags().BoolVar(&systemUrgent, "system-urgent", false, "为 Windows 11 高优事件开启 urgent 通知（--system-urgent=false 关闭；省略时沿用原配置）")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		p, err := path()
 		if err != nil {
@@ -214,6 +234,9 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 			if err := config.ApplyChannelSelection(&selected, channels); err != nil {
 				return err
 			}
+		}
+		if cmd.Flags().Changed("system-urgent") {
+			selected.System.Urgent = systemUrgent
 		}
 		config.ApplyChannelEnv(&selected, os.Getenv)
 		if !cmd.Flags().Changed("events") {
@@ -246,8 +269,9 @@ func newInstallCmd(s Streams, path pathFunc) *cobra.Command {
 	return cmd
 }
 
-// locateWindowsEndpointFile 可在测试里替换，避免真的调用 cmd.exe。
+// locateWindowsEndpointFile 与 diagnoseDesktopForDoctor 可在测试里替换，避免真的调用宿主机外部进程。
 var locateWindowsEndpointFile = magpieforward.WindowsEndpointFile
+var diagnoseDesktopForDoctor = notify.DiagnoseDesktopFull
 
 // windowsEndpointFile 在 WSL 里定位 Windows 侧的端点文件：magpie 通常运行在
 // Windows 上。找不到只提示、不中止安装——插件也可能就运行在 WSL 里，那时
@@ -270,7 +294,7 @@ func printSetupDone(s Streams, agent, path string) {
 	}
 	fmt.Fprintln(s.Stdout, "请将独立包保存在固定位置；移动后重新运行 init 更新接入路径。")
 }
-func deliver(ctx context.Context, s Streams, path, agent, channel, title, body string) error {
+func deliver(ctx context.Context, s Streams, path, agent, channel, event, title, body string) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
@@ -285,7 +309,7 @@ func deliver(ctx context.Context, s Streams, path, agent, channel, title, body s
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Behavior.SendTimeoutSeconds)*time.Second)
 	defer cancel()
-	if err := sender.Send(ctx, notify.Message{Agent: config.NormalizeAgent(agent), Event: "run_completed", Title: title, Body: body, CustomTitle: true}); err != nil {
+	if err := sender.Send(ctx, notify.Message{Agent: config.NormalizeAgent(agent), Event: event, Title: title, Body: body, CustomTitle: true}); err != nil {
 		return err
 	}
 	fmt.Fprintln(s.Stdout, "通知已提交，请在目标渠道确认收到。")
@@ -307,7 +331,7 @@ func newSendCmd(s Streams, path pathFunc) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return deliver(cmd.Context(), s, p, agent, channel, title, message)
+		return deliver(cmd.Context(), s, p, agent, channel, "run_completed", title, message)
 	}}
 	cmd.Flags().StringVar(&agent, "agent", "claude", config.AgentListText("、"))
 	cmd.Flags().StringVar(&channel, "channel", "system", config.ChannelListText(" 或 "))
@@ -325,7 +349,7 @@ func newTestCmd(s Streams, path pathFunc) *cobra.Command {
 		if args[0] == "magpie" {
 			return forwardTest(cmd.Context(), s, p, agent)
 		}
-		return deliver(cmd.Context(), s, p, agent, args[0], "Agent Notify 测试", "配置成功！这是一条测试通知。")
+		return deliver(cmd.Context(), s, p, agent, args[0], "test", "Agent Notify 测试", "配置成功！这是一条测试通知。")
 	}}
 	cmd.Flags().StringVar(&agent, "agent", "claude", "使用该 Agent 的渠道配置")
 	return cmd
@@ -367,7 +391,17 @@ func doctor(ctx context.Context, s Streams, path string) error {
 	if err != nil {
 		return err
 	}
-	diag := notify.DiagnoseDesktop(ctx)
+	probeOpts := notify.DesktopProbeOptions{}
+	for _, ag := range agents.All() {
+		a, n, _ := cfg.Target(ag.ID())
+		if a.Enabled && n.Channels.System.Enabled {
+			probeOpts.EnabledAgents = append(probeOpts.EnabledAgents, ag.ID())
+			if n.Channels.System.Urgent {
+				probeOpts.UrgentConfigured = true
+			}
+		}
+	}
+	diag := diagnoseDesktopForDoctor(ctx, probeOpts)
 	var problems []string
 	var notes []string
 	for _, ag := range agents.All() {
@@ -406,16 +440,22 @@ func doctor(ctx context.Context, s Streams, path string) error {
 		if ag.Spec.DoctorNote != "" {
 			notes = append(notes, ag.Spec.DoctorNote)
 		}
-		var chStatus []string
+		var enabledLabels []string
 		for _, spec := range config.ChannelCatalog() {
-			chStatus = append(chStatus, fmt.Sprintf("%s=%t", spec.ShortLabel, spec.IsEnabled(n.Channels)))
+			if spec.IsEnabled(n.Channels) {
+				enabledLabels = append(enabledLabels, spec.ShortLabel)
+			}
 		}
-		fmt.Fprintf(s.Stdout, "%s: %s | %s | 事件=%s\n", ag.Name(), status, strings.Join(chStatus, " "), strings.Join(n.Events, ","))
+		chText := "无"
+		if len(enabledLabels) > 0 {
+			chText = strings.Join(enabledLabels, ",")
+		}
+		fmt.Fprintf(s.Stdout, "%s: %s | 渠道=%s | 事件=%s\n", ag.Name(), status, chText, strings.Join(n.Events, ","))
 	}
 	if !diag.Available {
 		fmt.Fprintln(s.Stdout, "Windows 通知:", diag.Err)
 	} else {
-		fmt.Fprintf(s.Stdout, "Windows 通知: PowerShell 可用（%s）；请用 test system 验证桌面显示。\n", diag.Platform)
+		fmt.Fprintf(s.Stdout, "Windows 通知: PowerShell 可用（%s）；请用 test system 验证桌面显示。\n", diag.Summary())
 		for _, w := range diag.Warnings {
 			fmt.Fprintln(s.Stdout, "Windows 通知提示:", w)
 		}
