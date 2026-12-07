@@ -34,35 +34,51 @@ func hookEntries(raw json.RawMessage) ([]json.RawMessage, error) {
 }
 
 // newManagedEntry 构造一个只挂着我们那条 command hook 的 entry。
-func newManagedEntry(command string) (json.RawMessage, error) {
-	return json.Marshal(map[string]any{
-		"hooks": []any{
-			map[string]any{"type": "command", "command": command},
-		},
-	})
+// flat 为 true 时返回扁平 handler 对象（Antigravity 的 Stop/SessionStart 等）；
+// 否则返回标准 matcher group（含可选 matcher 字段）。
+func newManagedEntry(command, matcher string, flat bool) (json.RawMessage, error) {
+	handler := map[string]any{"type": "command", "command": command}
+	if flat {
+		return json.Marshal(handler)
+	}
+	entry := map[string]any{"hooks": []any{handler}}
+	if matcher != "" {
+		entry["matcher"] = matcher
+	}
+	return json.Marshal(entry)
 }
 
-// entryHasManagedHook 判断 entry 内是否挂着 command 含 marker 的 hook。
+// entryHasManagedHook 判断 entry 内是否挂着 command 含 marker 的 hook（兼容包装式与扁平式）。
 func entryHasManagedHook(entry json.RawMessage, marker string) bool {
-	hooks, ok := entryHooks(entry)
-	if !ok {
+	if hooks, ok := entryHooks(entry); ok {
+		for _, h := range hooks {
+			if strings.Contains(hookCommand(h), marker) {
+				return true
+			}
+		}
 		return false
 	}
-	for _, h := range hooks {
-		if strings.Contains(hookCommand(h), marker) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(hookCommand(entry), marker)
 }
 
 // syncEntryCommand 把 entry 里托管 hook 的 command 更新为 want，用于修复
 // 二进制路径过期的情况（issue #34）。返回（新字节, 是否含托管 hook, 是否改动）。
-// 不含托管 hook 或无需改动时，原字节原样返回。
+// 不含托管 hook 或无需改动时，原字节原样返回。同时兼容包装式（{"hooks":[...]}）与扁平式（{"command":...}）。
 func syncEntryCommand(entry json.RawMessage, marker, want string) (json.RawMessage, bool, bool) {
 	obj, hooks, ok := entryParts(entry)
 	if !ok {
-		return entry, false, false
+		cmd := hookCommand(entry)
+		if !strings.Contains(cmd, marker) {
+			return entry, false, false
+		}
+		if cmd == want {
+			return entry, true, false
+		}
+		rewritten, err := rewriteHookCommand(entry, want)
+		if err != nil {
+			return entry, true, false
+		}
+		return rewritten, true, true
 	}
 
 	found, changed := false, false
@@ -76,16 +92,7 @@ func syncEntryCommand(entry json.RawMessage, marker, want string) (json.RawMessa
 			continue
 		}
 		// 只重写这一条 hook：同一 entry 内用户挂的其它 hook 保持原字节
-		hookObj, err := common.DecodeOrderedObject(h)
-		if err != nil {
-			continue
-		}
-		quoted, err := json.Marshal(want)
-		if err != nil {
-			continue
-		}
-		hookObj.Set("command", quoted)
-		rewritten, err := json.Marshal(hookObj)
+		rewritten, err := rewriteHookCommand(h, want)
 		if err != nil {
 			continue
 		}
@@ -102,14 +109,31 @@ func syncEntryCommand(entry json.RawMessage, marker, want string) (json.RawMessa
 	return out, found, true
 }
 
+func rewriteHookCommand(raw json.RawMessage, want string) (json.RawMessage, error) {
+	hookObj, err := common.DecodeOrderedObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	quoted, err := json.Marshal(want)
+	if err != nil {
+		return nil, err
+	}
+	hookObj.Set("command", quoted)
+	return json.Marshal(hookObj)
+}
+
 // stripManagedHooks 从 entry 中摘掉所有托管 hook，用于卸载。
-// 返回（新字节, 是否保留这个 entry）。摘光后 entry 不再有 hook，返回 keep=false
-// 由调用方丢弃。entry 不含托管 hook 时原字节原样返回。
-func stripManagedHooks(entry json.RawMessage, marker string) (json.RawMessage, bool) {
+// 返回（新字节, 是否保留这个 entry, 是否实际摘除了托管 hook）。
+// 摘光后 entry 不再有 hook，返回 keep=false 由调用方丢弃。
+// entry 不含托管 hook 时原字节原样返回，changed=false。
+func stripManagedHooks(entry json.RawMessage, marker string) (json.RawMessage, bool, bool) {
 	obj, hooks, ok := entryParts(entry)
 	if !ok {
-		// 解析不了或没有 hooks 键：不是我们写的，原样保留
-		return entry, true
+		// 扁平 handler 命中 marker 时整条摘除；否则原样保留
+		if strings.Contains(hookCommand(entry), marker) {
+			return nil, false, true
+		}
+		return entry, true, false
 	}
 
 	kept := make([]json.RawMessage, 0, len(hooks))
@@ -122,16 +146,16 @@ func stripManagedHooks(entry json.RawMessage, marker string) (json.RawMessage, b
 		kept = append(kept, h)
 	}
 	if !removed {
-		return entry, true
+		return entry, true, false
 	}
 	if len(kept) == 0 {
-		return nil, false
+		return nil, false, true
 	}
 	out, err := rebuildEntry(obj, kept)
 	if err != nil {
-		return entry, true
+		return entry, true, false
 	}
-	return out, true
+	return out, true, true
 }
 
 // entryParts 把 entry 拆成保序的顶层对象与它的 hooks 数组。

@@ -1,11 +1,13 @@
 package hookinstall_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/flashzzw/agent-notify/internal/common"
 	"github.com/flashzzw/agent-notify/internal/hookinstall"
 )
 
@@ -293,5 +295,138 @@ func TestJSONHookSpec_NestedHooksPathLifecycle(t *testing.T) {
 	data, _ = os.ReadFile(onlyManaged)
 	if strings.Contains(string(data), `"hooks"`) || !strings.Contains(string(data), `"theme": "dark"`) {
 		t.Fatalf("empty nested hooks tree should be pruned cleanly:\n%s", data)
+	}
+}
+
+func TestJSONHookSpecRootEventsAndRemoveEmptyFile(t *testing.T) {
+	spec := hookinstall.JSONHookSpec{
+		Marker:          "handle-root-hook",
+		ManagedEvents:   []string{"Notification", "Stop"},
+		RootEvents:      true,
+		RemoveEmptyFile: true,
+	}
+
+	// 纯托管文件卸载后应自动删除，且先保留 .agent-notify.bak 备份
+	emptyPath := filepath.Join(t.TempDir(), "hooks.json")
+	if err := spec.Install(emptyPath, "/bin/agent-notify", hookinstall.Options{ConfigPath: `C:\Users\demo\.agent-notify\config.yaml`}); err != nil {
+		t.Fatalf("Install() error = %v", err)
+	}
+	installedData, err := os.ReadFile(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installedData), `C:/Users/demo/.agent-notify/config.yaml`) || strings.Contains(string(installedData), `C:\\Users`) {
+		t.Fatalf("Windows configPath should be normalized to forward slashes:\n%s", installedData)
+	}
+	if ok, err := spec.IsInstalled(emptyPath); err != nil || !ok {
+		t.Fatalf("IsInstalled() = (%v, %v), want (true, nil)", ok, err)
+	}
+	if err := spec.Uninstall(emptyPath); err != nil {
+		t.Fatalf("Uninstall() error = %v", err)
+	}
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Fatalf("empty root hooks file should be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(emptyPath + common.BackupSuffix); err != nil {
+		t.Fatalf("expected backup file before removing empty hooks.json: %v", err)
+	}
+
+	// 从未安装托管 hook 的空文件 {} 与用户自定义文件：Uninstall 绝不能误删、改写或产生 .bak
+	untouchedEmpty := filepath.Join(t.TempDir(), "untouched-empty.json")
+	if err := os.WriteFile(untouchedEmpty, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Uninstall(untouchedEmpty); err != nil {
+		t.Fatalf("Uninstall(untouched empty) error = %v", err)
+	}
+	if got, err := os.ReadFile(untouchedEmpty); err != nil || string(got) != "{}" {
+		t.Fatalf("untouched empty file should remain intact: (%q, %v)", got, err)
+	}
+	if _, err := os.Stat(untouchedEmpty + common.BackupSuffix); !os.IsNotExist(err) {
+		t.Fatalf("untouched empty file must not create backup: %v", err)
+	}
+
+	untouchedUser := filepath.Join(t.TempDir(), "untouched-user.json")
+	userSeed := `{"Stop":[{"hooks":[{"type":"command","command":"echo keep"}]}]}`
+	if err := os.WriteFile(untouchedUser, []byte(userSeed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Uninstall(untouchedUser); err != nil {
+		t.Fatalf("Uninstall(untouched user) error = %v", err)
+	}
+	if got, err := os.ReadFile(untouchedUser); err != nil || string(got) != userSeed {
+		t.Fatalf("untouched user file should remain byte-identical:\n got: %s\nwant: %s", got, userSeed)
+	}
+	if _, err := os.Stat(untouchedUser + common.BackupSuffix); !os.IsNotExist(err) {
+		t.Fatalf("untouched user file must not create backup: %v", err)
+	}
+
+	// 包含其它用户顶层键时卸载应保留文件与用户键
+	mixedPath := filepath.Join(t.TempDir(), "mixed.json")
+	if err := os.WriteFile(mixedPath, []byte(`{"hooksDisabled":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Install(mixedPath, "/bin/agent-notify", hookinstall.Options{}); err != nil {
+		t.Fatalf("Install() error = %v", err)
+	}
+	if err := spec.Uninstall(mixedPath); err != nil {
+		t.Fatalf("Uninstall() error = %v", err)
+	}
+	data, err := os.ReadFile(mixedPath)
+	if err != nil {
+		t.Fatalf("mixed file should be preserved: %v", err)
+	}
+	if !strings.Contains(string(data), `"hooksDisabled": false`) || strings.Contains(string(data), "handle-root-hook") {
+		t.Fatalf("unexpected mixed file after Uninstall:\n%s", data)
+	}
+}
+
+func TestJSONHookSpecFlatEventsMatchersAndBeforeInstall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	called := 0
+	spec := hookinstall.JSONHookSpec{
+		Marker:          "handle-hybrid-hook",
+		ManagedEvents:   []string{"Stop", "PreToolUse"},
+		HooksPath:       []string{"agent-notify"},
+		FlatEvents:      []string{"Stop"},
+		EventMatchers:   map[string]string{"PreToolUse": "ask_question"},
+		RemoveEmptyFile: true,
+		BeforeInstall: func(_ string, _ *common.OrderedObject) error {
+			called++
+			return nil
+		},
+	}
+
+	if err := spec.Install(path, "/old/bin", hookinstall.Options{}); err != nil {
+		t.Fatalf("Install() error = %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("BeforeInstall called %d times, want 1", called)
+	}
+	// 重装同步路径应覆盖扁平与 matcher 两种条目
+	if err := spec.Install(path, "/new/bin", hookinstall.Options{}); err != nil {
+		t.Fatalf("re-Install() error = %v", err)
+	}
+	data, _ := os.ReadFile(path)
+	text := string(data)
+	if strings.Contains(text, "/old/bin") || strings.Count(text, "/new/bin") != 2 {
+		t.Fatalf("sync failed across flat and matcher entries:\n%s", text)
+	}
+	if !strings.Contains(text, `"matcher": "ask_question"`) {
+		t.Fatalf("missing matcher on PreToolUse:\n%s", text)
+	}
+
+	// BeforeInstall 返回错误时原文件必须一字节不变
+	before := string(data)
+	failing := spec
+	failing.BeforeInstall = func(_ string, _ *common.OrderedObject) error {
+		return errors.New("schema rejected")
+	}
+	if err := failing.Install(path, "/bad/bin", hookinstall.Options{}); err == nil || !strings.Contains(err.Error(), "schema rejected") {
+		t.Fatalf("expected BeforeInstall error, got %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != before {
+		t.Fatalf("file changed despite BeforeInstall error:\n%s", after)
 	}
 }

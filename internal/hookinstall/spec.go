@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/flashzzw/agent-notify/internal/common"
@@ -33,8 +34,22 @@ type JSONHookSpec struct {
 	ManagedEvents []string
 	TurnEvent     string
 	LegacyEvents  []string
-	// HooksPath 指定事件映射在 JSON 中的嵌套键路径；留空默认 ["hooks"]（例如嵌套配置可配 ["hooks", "events"]）。
+	// HooksPath 指定事件映射在 JSON 中的嵌套键路径；留空且 RootEvents 为 false 时默认 ["hooks"]
+	//（例如嵌套配置可配 ["hooks", "events"]，命名分组可配 ["agent-notify"]）。
 	HooksPath []string
+	// RootEvents 为 true 时表示事件直接位于 JSON 根对象下（如 Factory Droid 的 hooks.json），
+	// 不再默认落到 ["hooks"] 子对象下。
+	RootEvents bool
+	// RemoveEmptyFile 为 true 时，卸载清光托管条目且文件不再包含任何其余顶层键时删除整个文件
+	//（适用于 agent-notify 专用或纯 hooks 文件，如 Grok / Droid / Antigravity）。
+	RemoveEmptyFile bool
+	// FlatEvents 列出使用扁平 handler 数组（[{"type":"command","command":"..."}]）而非
+	// matcher 包装对象（[{"hooks":[...]}]）的事件名（如 Antigravity 的 Stop）。
+	FlatEvents []string
+	// EventMatchers 为指定事件新建 matcher group 条目时附带 "matcher" 字段（如 Antigravity 的 PreToolUse: "ask_question"）。
+	EventMatchers map[string]string
+	// BeforeInstall 可选安装前钩子，在进入 HooksPath 写入前规整或校验根对象（例如 ZCode 规整 hooks 形状并置 enabled=true）。
+	BeforeInstall func(path string, settings *common.OrderedObject) error
 	// BuildCommand 可选自定义命令构造；留空使用标准 shell 引号 + Marker + --config。
 	BuildCommand func(binaryPath, configPath string) string
 	// AfterInstall 可选安装后钩子（例如 Codex 启用 config.toml 的 [features] hooks = true）。
@@ -42,10 +57,25 @@ type JSONHookSpec struct {
 }
 
 func (s JSONHookSpec) hooksPath() []string {
+	if s.RootEvents {
+		return nil
+	}
 	if len(s.HooksPath) == 0 {
 		return []string{"hooks"}
 	}
 	return s.HooksPath
+}
+
+func (s JSONHookSpec) hooksPathPrefix() string {
+	path := s.hooksPath()
+	if len(path) == 0 {
+		return "(root)"
+	}
+	return strings.Join(path, ".")
+}
+
+func (s JSONHookSpec) isFlatEvent(event string) bool {
+	return slices.Contains(s.FlatEvents, event)
 }
 
 func (s JSONHookSpec) buildCommand(binaryPath, configPath string) string {
@@ -57,9 +87,13 @@ func (s JSONHookSpec) buildCommand(binaryPath, configPath string) string {
 }
 
 func configArgument(configPath string) string {
+	configPath = strings.TrimSpace(configPath)
 	if configPath == "" {
 		return ""
 	}
+	// 与 ResolveBinaryPath 对齐：统一使用正斜杠，避免 Windows 路径经 QuotePathForShell
+	// 输出双反斜杠（正斜杠在 cmd.exe / PowerShell / Git Bash 中均原生可用）。
+	configPath = strings.ReplaceAll(configPath, "\\", "/")
 	return " --config " + common.QuotePathForShell(configPath)
 }
 
@@ -68,6 +102,11 @@ func (s JSONHookSpec) Install(path, binaryPath string, opts Options) error {
 	settings, err := readOrderedSettings(path)
 	if err != nil {
 		return err
+	}
+	if s.BeforeInstall != nil {
+		if err := s.BeforeInstall(path, &settings); err != nil {
+			return err
+		}
 	}
 	hooksPath := s.hooksPath()
 	objs := make([]common.OrderedObject, len(hooksPath)+1)
@@ -95,8 +134,8 @@ func (s JSONHookSpec) Install(path, binaryPath string, opts Options) error {
 		}
 	}
 	command := s.buildCommand(binaryPath, opts.ConfigPath)
-	if err := installManagedHooks(target, events, s.Marker, command,
-		refuseNonArrayEvent(strings.Join(hooksPath, "."))); err != nil {
+	if err := installManagedHooks(target, events, s.Marker, command, s.isFlatEvent, s.EventMatchers,
+		refuseNonArrayEvent(s.hooksPathPrefix())); err != nil {
 		return err
 	}
 
@@ -155,8 +194,13 @@ func (s JSONHookSpec) Uninstall(path string) error {
 		objs[i+1] = child
 	}
 
-	if err := uninstallManagedHooks(&objs[len(hooksPath)], s.Marker); err != nil {
+	removed, err := uninstallManagedHooks(&objs[len(hooksPath)], s.Marker)
+	if err != nil {
 		return err
+	}
+	if !removed {
+		// 文件中没有任何带 Marker 的托管条目：绝不改写、绝不落备份、绝不误删用户空配置。
+		return nil
 	}
 	for i := len(hooksPath) - 1; i >= 0; i-- {
 		if objs[i+1].Len() == 0 {
@@ -165,44 +209,57 @@ func (s JSONHookSpec) Uninstall(path string) error {
 			return err
 		}
 	}
+	if s.RemoveEmptyFile && objs[0].Len() == 0 {
+		return common.RemoveFileWithBackup(path)
+	}
 	return writeOrderedSettings(path, objs[0])
 }
 
 // stripEventEntries 摘除单个事件的托管条目，同时保留用户在同一事件下的其他处理器。
 // ignoreNonArray 为 true 时，非数组形态的事件值原样保留（用于卸载不阻塞用户无关配置）。
-func stripEventEntries(events *common.OrderedObject, event, marker string, ignoreNonArray bool) error {
+// 返回是否实际摘除了带 marker 的托管条目。
+func stripEventEntries(events *common.OrderedObject, event, marker string, ignoreNonArray bool) (bool, error) {
 	raw, ok := events.Get(event)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	entries, err := hookEntries(raw)
 	if err != nil {
 		if ignoreNonArray {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	kept := make([]json.RawMessage, 0, len(entries))
+	removedAny := false
 	for _, entry := range entries {
-		if stripped, keep := stripManagedHooks(entry, marker); keep {
+		stripped, keep, changed := stripManagedHooks(entry, marker)
+		if changed {
+			removedAny = true
+		}
+		if keep {
 			kept = append(kept, stripped)
 		}
 	}
+	if !removedAny {
+		return false, nil
+	}
 	if len(kept) == 0 {
 		events.Delete(event)
-		return nil
+		return true, nil
 	}
 	encoded, err := json.Marshal(kept)
 	if err != nil {
-		return err
+		return false, err
 	}
 	events.Set(event, encoded)
-	return nil
+	return true, nil
 }
 
 // removeManagedEvent 摘除单个事件的托管条目，同时保留用户在同一事件下的其他处理器。
 func removeManagedEvent(events *common.OrderedObject, event, marker string) error {
-	return stripEventEntries(events, event, marker, false)
+	_, err := stripEventEntries(events, event, marker, false)
+	return err
 }
 
 // readOrderedSettings 以保序形式读入一个 JSON 配置文件。
@@ -267,6 +324,7 @@ func setChildObject(parent *common.OrderedObject, key string, child common.Order
 // 事件的值不是数组时把它交给 onNonArray 处理：返回错误则中止整个安装
 // （文件不被写入，用户原值完好），返回 nil 则跳过该事件、保留原值。
 func installManagedHooks(events *common.OrderedObject, managed []string, marker, command string,
+	isFlat func(string) bool, matchers map[string]string,
 	onNonArray func(event string, err error) error) error {
 	for _, event := range managed {
 		raw, _ := events.Get(event)
@@ -287,7 +345,7 @@ func installManagedHooks(events *common.OrderedObject, managed []string, marker,
 			}
 		}
 		if !found {
-			entry, err := newManagedEntry(command)
+			entry, err := newManagedEntry(command, matchers[event], isFlat != nil && isFlat(event))
 			if err != nil {
 				return err
 			}
@@ -307,13 +365,18 @@ func installManagedHooks(events *common.OrderedObject, managed []string, marker,
 //
 // 非数组形态的事件值原样保留：那里面不可能有我们写的 entry，而卸载不该被
 // 用户的无关配置阻塞。
-func uninstallManagedHooks(events *common.OrderedObject, marker string) error {
+func uninstallManagedHooks(events *common.OrderedObject, marker string) (bool, error) {
+	removed := false
 	for _, event := range events.Keys() {
-		if err := stripEventEntries(events, event, marker, true); err != nil {
-			return err
+		changed, err := stripEventEntries(events, event, marker, true)
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			removed = true
 		}
 	}
-	return nil
+	return removed, nil
 }
 
 // hasManagedHook 检测 events 对象里是否已登记我们的 hook。

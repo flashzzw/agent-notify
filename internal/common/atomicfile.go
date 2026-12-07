@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 )
@@ -83,4 +84,28 @@ func WriteFileAtomicWithBackup(path string, data []byte, perm os.FileMode) error
 		}
 	}
 	return WriteFileAtomic(path, data, perm)
+}
+
+// RemoveFileWithBackup 在删除用户配置文件前先保留同权限的 .agent-notify.bak 备份；
+// 目标文件不存在时幂等返回 nil。
+func RemoveFileWithBackup(path string) error {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	backupPerm := os.FileMode(0o644)
+	if st, statErr := os.Stat(path); statErr == nil {
+		backupPerm = st.Mode().Perm()
+	}
+	backupPath := path + BackupSuffix
+	if writeErr := WriteFileAtomic(backupPath, old, backupPerm); writeErr == nil {
+		_ = os.Chmod(backupPath, backupPerm)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
