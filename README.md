@@ -2,18 +2,18 @@
 
 # Agent Notify
 
-**Know when your coding agent needs you.** Send approval requests, input prompts, completions and failures to Windows notifications or a WeCom (WeChat Work) group bot.
+**Know when your coding agent needs you.** Send approval requests, input prompts, completions and failures to Windows notifications, WeCom, ntfy, Bark, DingTalk, Slack, or a custom HTTP(S) webhook.
 
 [简体中文](README.zh-CN.md) · [Downloads](https://github.com/flashzzw/agent-notify/releases/latest) · [Report a bug](https://github.com/flashzzw/agent-notify/issues)
 
 [![Test](https://github.com/flashzzw/agent-notify/actions/workflows/test.yml/badge.svg)](https://github.com/flashzzw/agent-notify/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-This edition supports **Claude Code, Codex, and Senpi-based Oh My OpenCode (OMO)** on **Windows and WSL**. Each agent can independently enable desktop notifications, WeCom, or both. The command-line wizard currently uses Chinese labels.
+This edition supports **Claude Code, Codex, Senpi-based Oh My OpenCode (OMO), ZCode, Grok, Factory Droid, and Antigravity (`agy`)** on **Windows and WSL**. Each agent can independently enable Windows desktop notifications, WeCom, ntfy, Bark, DingTalk, Slack, or a custom webhook with concurrent fan-out and isolated per-channel timeouts. The command-line wizard currently uses Chinese labels.
 
 WeCom notifications use plain text for compatibility with WeChat. Messages include a title, body, timestamp and available project, workspace and session details. Long content is truncated at UTF-8 character boundaries to keep the entire message within 2048 bytes.
 
-Windows notification headers have distinct names and small icons: `Codex Notify`, `Claude Notify`, and `OMO Notify`. Each toast shows the project name in an attribution line; the body is text only, with no image, and carries just the event message. Icons are embedded in the executable and cached on Windows at first use, including when sending from WSL, with no downloads required. Titles and bodies can be customized with `behavior.title_template` / `body_template` placeholders such as `{agentName}` and `{event}` — see [usage](docs/usage.md).
+Windows notification headers have distinct names and small icons: `Codex Notify`, `Claude Notify`, `OMO Notify`, `ZCode Notify`, `Grok Notify`, `Droid Notify`, and `Antigravity Notify`. Each toast shows the project name in an attribution line; the body is text only, with no image, and carries just the event message. Icons are embedded in the executable and cached on Windows at first use, including when sending from WSL, with no downloads required. Titles and bodies can be customized with `behavior.title_template` / `body_template` placeholders such as `{agentName}` and `{event}` — see [usage](docs/usage.md).
 
 ## Install
 
@@ -53,7 +53,7 @@ agent-notify test system --agent claude
 agent-notify doctor
 ```
 
-Replace `claude` with `codex` or `omo`. For WeCom, create a group bot and paste its webhook into the wizard's hidden input. Automation can supply `AGENT_NOTIFY_WECOM_WEBHOOK` before `install`:
+Replace `claude` with `codex`, `omo`, `zcode`, `grok`, `droid`, or `antigravity` (`agy`). For WeCom, create a group bot and paste its webhook into the wizard's hidden input. Automation can supply `AGENT_NOTIFY_WECOM_WEBHOOK` before `install`:
 
 ```bash
 agent-notify install --agent claude --channels system,wechat-work
@@ -69,22 +69,26 @@ The environment variable is read during setup and saved to the local configurati
 | Claude Code (`claude`) | `~/.claude/settings.json` | permission, input, completed, failed, subagent, tool failed |
 | Codex (`codex`) | `~/.codex/hooks.json` and the hooks feature in `config.toml` | permission, completed, interrupted, subagent |
 | OMO / Senpi (`omo`) | `~/.omo/agent/extensions/agent-notify.ts` when that agent directory exists; otherwise `~/.senpi/agent/extensions/agent-notify.ts` | permission, input, completed, failed, interrupted, subagent |
+| ZCode (`zcode`) | `~/.zcode/cli/config.json` (`hooks.events` + `hooks.enabled: true`) | permission, completed, tool failed |
+| Grok (`grok`) | `~/.grok/hooks/agent-notify.json` | permission, input, completed, failed, tool failed |
+| Factory Droid (`droid`) | `~/.factory/hooks.json` | permission, input, completed, interrupted, subagent |
+| Antigravity (`antigravity`, alias `agy`) | `~/.gemini/config/hooks.json` (named group `agent-notify`) | input (`ask_question`), completed, failed, interrupted |
 
 The `interrupted`, `subagent` and `tool failed` events are opt-in: they stay off for upgrades and fresh installs until selected. Hook subscriptions are a snapshot taken at install time — after upgrading the binary, rerun `install` per agent to subscribe new events.
 
-This OMO integration targets the Senpi extension interface (`agent_settled` and `herdr:blocked`). It does not install the older OpenCode plugin. Restart Codex after installation and run `/hooks` to review and trust hook changes. In OMO, run `/reload` or restart to load the extension. See [configuration and troubleshooting](docs/usage.md) for custom directories, project scope and event names.
+This OMO integration targets the Senpi extension interface (`agent_settled` and `herdr:blocked`). It does not install the older OpenCode plugin. Restart Codex after installation and run `/hooks` to review and trust hook changes. In OMO, run `/reload` or restart to load the extension. Factory Droid hot-reloads `~/.factory/hooks.json` without a restart. For ZCode, Grok, and Antigravity, start a new session or restart the CLI/app to pick up updated hooks. See [configuration and troubleshooting](docs/usage.md) for custom directories, project scope and event names.
 
 ## With magpie
 
-If you run the [magpie](https://usemagpie.ai) gateway, the [magpie plugin](magpie-plugin/README.md) in this repository can send the notifications instead: channels and the WeCom webhook are configured once in the plugin and shared by WSL and Windows, and notifications carry the turn's duration, model and origin. Agents behind the gateway get completed and failed notifications with no hook at all. For approval and input prompts, and for agents that bypass the gateway, run `agent-notify install --agent <id> --magpie` on that side to forward hook events to the plugin. See [configuration and troubleshooting](docs/usage.md).
+If you run the [magpie](https://usemagpie.ai) gateway, the [magpie plugin](magpie-plugin/README.md) in this repository can send the notifications instead: channels (Windows notifications, WeCom, ntfy, Bark, Gotify, ServerChan, Slack and custom webhooks) are configured once in the plugin and shared by WSL and Windows, and notifications carry the turn's duration, model and origin. Agents behind the gateway get completed and failed notifications with no hook at all. For approval and input prompts, and for agents that bypass the gateway, run `agent-notify install --agent <id> --magpie` on that side to forward hook events to the plugin. See [configuration and troubleshooting](docs/usage.md).
 
 ## Daily use
 
 ```bash
-agent-notify config show                 # Redacts webhook values
+agent-notify config show                 # Redacts channel secrets and webhook URLs
 agent-notify disable --agent codex
 agent-notify enable --agent codex
-agent-notify freeze --for 30m            # Pause WeCom; desktop notifications continue
+agent-notify freeze --for 30m            # Pause all remote channels; desktop notifications continue
 agent-notify unfreeze
 agent-notify uninstall --agent claude    # Preserve other hooks and notification config
 agent-notify --help
@@ -96,7 +100,7 @@ Hooks contain the absolute executable path. After moving or updating the install
 
 ## Privacy
 
-WeCom receives the notification's event, message and, where present, workspace information. Agent messages can contain code or private project details. Local configuration and backups contain the webhook secret; keep them private. See [SECURITY.md](https://github.com/flashzzw/agent-notify/blob/main/SECURITY.md) before sharing logs or configuration.
+Enabled remote channels (WeCom, ntfy, Bark, DingTalk, Slack, custom webhooks, and Gotify/ServerChan in the magpie plugin) receive the notification's event, message and, where present, workspace information. Agent messages can contain code or private project details. Local configuration and backups contain channel credentials (webhook URLs, tokens, device keys, signing secrets and custom auth headers); keep them private. See [SECURITY.md](https://github.com/flashzzw/agent-notify/blob/main/SECURITY.md) before sharing logs or configuration.
 
 ## Development
 

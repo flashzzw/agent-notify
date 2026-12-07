@@ -1,6 +1,6 @@
 # Agent Notify · magpie 插件
 
-Agent 的回合完成、失败、等待授权或等待输入时，发一条 Windows 系统通知和一条企业微信纯文本消息。WSL 与 Windows 两侧的 CLI 共用这一份配置。
+Agent 的回合完成、失败、等待授权或等待输入时，发送 Windows 系统通知以及企业微信、ntfy、Bark、Gotify、Server酱、Slack、自定义 Webhook 通知。WSL 与 Windows 两侧的 CLI 共用这一份配置。
 
 ```text
 ✅ Claude Code 完成 · agent-notify
@@ -25,7 +25,7 @@ magpie plugin add ./magpie-plugin
 
 magpie 运行在 Windows、仓库在 WSL 里时，用 `\\wsl.localhost\<发行版>\...\agent-notify\magpie-plugin` 这样的路径。改了插件源码后不用重装：按路径添加的插件，magpie 在下一次用到它时会发现文件变了，自动用新文件重新加载（0.1.4623 上实测，有网关流量时保存后几秒内生效）；没生效时，在 app 里把插件关掉再打开。这也意味着这个目录里每一次保存都会直接上线，包括改到一半的。
 
-然后在 magpie 侧边栏的「Agent 通知」页面打开渠道、填企业微信群机器人的 Webhook 地址。也可以用命令：
+然后在 magpie 侧边栏的「Agent 通知」页面打开需要的渠道并填写凭据。也可以用命令：
 
 ```bash
 magpie plugin options agent-notify-magpie '{"channels":{"toast":{"enabled":true},"wecom":{"enabled":true,"webhook":"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"}}}'
@@ -41,6 +41,7 @@ magpie plugin options agent-notify-magpie '{"channels":{"toast":{"enabled":true}
 agent-notify install --agent claude --magpie
 agent-notify install --agent codex --magpie
 agent-notify install --agent omo --magpie
+# 也支持 zcode / grok / droid / antigravity（别名 agy）
 agent-notify test magpie
 ```
 
@@ -53,7 +54,7 @@ hook 连的是 `127.0.0.1`。magpie 在 Windows、Agent 在 WSL 时，WSL 要用
 装了 hook 的会话，回合结束由 hook 报，网关不再重复发：
 
 - 同一个会话有过 hook 上报，或同名 Agent 在同一侧（WSL / Windows）有过上报，12 小时内网关判定的「完成」不发。网关的会话 id 就是 Agent 自己的会话 id，所以两边名字不同也认得出来：桌面版 Code 标签页里跑的 Claude Code，hook 报的是 `claude`，网关叫它 `claude-desktop`。
-- 「失败」只让给自己会报失败的 hook（Claude、OMO）。Codex 的 hook 没有失败事件，网关判定的失败对它照发；它的 hook 刚报过「已中断」（用户按了 Esc）时，那次失败不发。
+- 「失败」只让给自己会报失败的 hook（Claude、OMO、Grok、Antigravity）。Codex、ZCode 与 Droid 的 hook 没有回合级失败事件，网关判定的失败对它们照发；若 hook 刚报过「已中断」（例如 Codex 按 Esc 或 Droid 中断回合），那次失败不发。
 - 插件宿主重启后不记得谁有 hook：同一会话的回合结束，网关刚发过，随后 hook 报的在 `dedupeSeconds` 内不再发。
 
 同一侧不要把独立模式（`--channels`）和插件混着用：独立模式的 hook 自己发通知，插件不知道，网关还会再发一条。
@@ -64,12 +65,18 @@ hook 连的是 `127.0.0.1`。magpie 在 Windows、Agent 在 WSL 时，WSL 要用
 {
   "enabled": true,              // false：什么都不发，其余设置保留
   "channels": {
-    "toast": { "enabled": true },                  // Windows 系统通知
-    "wecom": { "enabled": false, "webhook": "" }   // 企业微信群机器人，msgtype: text
+    "toast": { "enabled": true, "urgent": false },                                     // Windows 系统通知（urgent: Win11 高优事件紧急通知，默认关）
+    "wecom": { "enabled": false, "webhook": "" },                                      // 企业微信群机器人，msgtype: text
+    "ntfy": { "enabled": false, "topic": "", "server": "", "token": "", "priority": "auto" }, // ntfy（默认 https://ntfy.sh），JSON 发布
+    "bark": { "enabled": false, "key": "", "server": "", "group": "", "sound": "" },   // Bark（默认 https://api.day.app/push）
+    "gotify": { "enabled": false, "server": "", "token": "", "priority": 5 },          // Gotify（X-Gotify-Key 鉴权）
+    "serverchan": { "enabled": false, "key": "" },                                     // Server酱 Turbo（SCT…）或 Server酱³（sctp<uid>t…）
+    "slack": { "enabled": false, "webhook": "" },                                      // Slack Incoming Webhook，纯文本
+    "webhook": { "enabled": false, "url": "", "headerName": "", "headerValue": "" }    // 自定义 HTTP(S) Webhook，POST 结构化 JSON
   },
   "events": ["permission_required", "input_required", "run_completed", "run_failed"],
                                 // 另有 run_interrupted、subagent_completed、tool_failed
-  "agents": [],                 // 留空为全部；否则只限这些 id（claude、codex、omo…）
+  "agents": [],                 // 留空为全部；否则只限这些 id（claude、codex、omo、zcode、grok、droid、antigravity…）
   "minSeconds": 0,              // 短于它的回合不通知；等待授权和等待输入不受影响
   "includeText": true,          // 附上模型回复的开头（去掉 markdown 标记的纯文本）
   "maxTextLength": 200,
@@ -84,7 +91,11 @@ hook 连的是 `127.0.0.1`。magpie 在 Windows、Agent 在 WSL 时，WSL 要用
 }
 ```
 
-企业微信地址只接受 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…`；填了别的地址这个渠道不发送。
+各渠道的校验与安全约束：
+
+- 企业微信只接受 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…`；Slack 只接受 `https://hooks.slack.com/services/…`；Server酱只接受 `SCT…` 或 `sctp<uid>t…` 格式的 SendKey。
+- `ntfy` / `bark` / `gotify` 的自建服务地址须为不含查询参数与用户信息的 `http(s)` URL；`gotify` 通过 `X-Gotify-Key` 请求头鉴权，`bark` 通过 `POST /push` 请求体传递 `device_key`，均不出现在 URL 路径或查询串中。
+- 自定义 `webhook` 发送包含 `version: 1`、`sentAt`、`kind`、`agent`、`project`、`title`、`body` 等字段的结构化 JSON，默认认证头为 `Authorization`（且禁止覆盖 `Host` / `Content-Type` 等保留头）；所有渠道的凭据字段和 URL 都不会写入日志。
 
 「本机自己的 Agent」按 magpie 给请求标的来源认：`local`（本机上不带网关密钥的请求）和 `magpie-key`（magpie 自己生成、写进本机 Agent 的那把共享密钥，且请求来自本机）。其他具名密钥和其他设备的请求（`gateway-key`、`remote`）默认不通知，比如另一台电脑经本机 magpie 转发的会话。
 

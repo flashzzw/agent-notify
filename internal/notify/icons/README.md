@@ -6,6 +6,10 @@ Windows uses these embedded PNGs for the small notification source icon:
 - `claude.png`: orange Claude mark, 96 × 96.
 - `omo.png`: 128 × 128 PNG rendered from the user-provided
   [`assets/omo-icon-light.svg`](../../../assets/omo-icon-light.svg).
+- `zcode.png`: ZCode mark, 64 × 64 (preserved from upstream repository history).
+- `grok.png`: Grok mark, 64 × 64 (preserved from upstream repository history).
+- `droid.png`: Factory Droid mark, 64 × 64 (preserved from upstream repository history).
+- `antigravity.png`: Antigravity rounded-square indigo/violet mark, 128 × 128.
 
 Codex and Claude preserve the previous local notifier's artwork. To regenerate
 the OMO PNG from the repository root:
