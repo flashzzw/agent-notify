@@ -442,6 +442,12 @@ const tools = [{ name: "Bash", input_schema: { type: "object" } }]
 const ask = { model: "m", tools, messages: [{ role: "user", content: "fix the test" }] }
 const answer = { type: "message", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "All **tests** pass now." }] }
 const gctx = (extra = {}) => ({ protocol: "anthropic", agent: "claude", session: "sess-1", cwd: "/home/me/code/demo", origin: "local", model: "claude-opus", state: {}, options: both, ...extra })
+// 与 gctx() 默认 POSIX cwd 同侧的 hook origin：Windows/WSL 下是 wsl（保留发行版名以一并验证
+// originKind 归一化），非 WSL Linux（如 CI ubuntu-latest）下是 linux。
+const sameSideOrigin = (cwd = "/home/me/code/demo") => {
+  const inferred = originOf(cwd)
+  return inferred === "wsl" ? "wsl:Ubuntu-24.04" : inferred
+}
 
 test("网关判定的完成：默认不限用时，带模型、来源和纯文本回复", async () => {
   const c = gctx()
@@ -457,14 +463,15 @@ test("网关判定的完成：默认不限用时，带模型、来源和纯文�
 })
 
 test("某一侧的 Agent 有 hook 上报时，网关对它不再重复发完成通知", async () => {
-  emit(hook("turn_started"), both) // WSL 侧的 claude 装了 hook
   const c = gctx()
+  const origin = sameSideOrigin(c.cwd)
+  emit(hook("turn_started", { origin }), both) // 与网关同侧的 claude 装了 hook
   onRequest(ask, c)
   minutes(2)
   onResponse(answer, c)
   await settled()
   expect(sent).toHaveLength(0)
-  emit(hook("run_completed", { text: "ok" }), both)
+  emit(hook("run_completed", { origin, text: "ok" }), both)
   await settled()
   expect(sent).toHaveLength(2)
   // hook 事件里没有模型，从网关看到的同一目录的请求补上
@@ -472,7 +479,7 @@ test("某一侧的 Agent 有 hook 上报时，网关对它不再重复发完成�
 })
 
 test("另一侧（Windows）的同名 Agent 没装 hook，网关照发", async () => {
-  emit(hook("turn_started"), both)
+  emit(hook("turn_started", { origin: sameSideOrigin() }), both)
   const c = gctx({ cwd: "C:\\work\\demo", session: "sess-win" })
   onRequest(ask, c)
   minutes(1)
@@ -631,9 +638,9 @@ test("没发出去的事件带原因记进日志；回合开始不记，被忽�
   const file = join(dir, "magpie-plugin.log")
   try {
     resetHub(file)
-    emit(hook("turn_started"), both)
-    emit(hook("tool_failed", { text: "secret output" }), both)
     const c = gctx()
+    emit(hook("turn_started", { origin: sameSideOrigin(c.cwd) }), both)
+    emit(hook("tool_failed", { text: "secret output" }), both)
     onRequest(ask, c)
     minutes(1)
     onResponse(answer, c)
